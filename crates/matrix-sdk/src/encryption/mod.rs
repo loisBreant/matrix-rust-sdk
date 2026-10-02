@@ -2546,11 +2546,39 @@ mod tests {
             .mount(&server)
             .await;
 
+        // Filow patch 1: in an encrypted room a reaction leaves encrypted,
+        // never in the clear.
         Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/r0/rooms/.*/send/m\.reaction/.*".to_owned()))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "event_id": event_id,
             })))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/_matrix/client/r0/rooms/.*/send/m\.room\.encrypted/.*".to_owned()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "event_id": event_id,
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/r0/rooms/.*/members"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "chunk": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/r0/keys/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "device_keys": {} })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/r0/keys/upload"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({ "one_time_key_counts": { "signed_curve25519": 50 } }),
+            ))
             .mount(&server)
             .await;
 
