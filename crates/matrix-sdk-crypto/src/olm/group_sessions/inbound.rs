@@ -646,8 +646,13 @@ impl InboundGroupSession {
             serde_json::to_value(&event.unsigned).unwrap_or_default(),
         );
 
-        if let Some(decrypted_content) =
-            decrypted_object.get_mut("content").and_then(|c| c.as_object_mut())
+        // Filow patch 11: the clear copy is not covered by the ciphertext, so
+        // the homeserver can add one to any event; a client built with
+        // `plaintext-relations-only` believes only the relation the sender
+        // encrypted.
+        if !cfg!(feature = "plaintext-relations-only")
+            && let Some(decrypted_content) =
+                decrypted_object.get_mut("content").and_then(|c| c.as_object_mut())
             && !decrypted_content.contains_key("m.relates_to")
             && let Some(relation) = &event.content.relates_to
         {
