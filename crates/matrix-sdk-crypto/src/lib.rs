@@ -106,7 +106,7 @@ pub use machine::{
 use matrix_sdk_common::deserialized_responses::{DecryptedRoomEvent, UnableToDecryptInfo};
 #[cfg(feature = "qrcode")]
 pub use matrix_sdk_qrcode;
-pub use olm::{Account, CrossSigningStatus, EncryptionSettings, Session};
+pub use olm::{Account, CrossSigningStatus, EncryptionSettings, EnvelopeRelations, Session};
 use serde::{Deserialize, Serialize};
 pub use session_manager::{CollectStrategy, RoomKeyRecipientBinding};
 pub use store::{

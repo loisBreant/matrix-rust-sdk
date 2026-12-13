@@ -4,6 +4,7 @@ mod cross_signing;
 mod dehydrated_devices;
 mod own_user_only_room_keys;
 mod recovery;
+mod relations_in_ciphertext;
 mod room_creation;
 mod secret_storage;
 mod secrets_from_memory;

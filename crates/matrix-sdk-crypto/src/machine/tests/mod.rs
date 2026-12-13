@@ -886,6 +886,82 @@ async fn test_megolm_encryption() {
     }
 }
 
+/// Filow patch 10: an event encrypted under MSC4392 carries no relation in its
+/// envelope, and the receiving machine still gives the whole relation back
+/// from the ciphertext, for a reaction and for a reply.
+#[async_test]
+async fn test_relations_kept_in_ciphertext_are_decrypted_whole() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    let room_id = room_id!("!test:example.org");
+    let to_device_requests = alice
+        .share_room_key(room_id, iter::once(bob.user_id()), EncryptionSettings::default())
+        .await
+        .unwrap();
+    let event = ToDeviceEvent::new(
+        alice.user_id().to_owned(),
+        to_device_requests_to_content(to_device_requests),
+    );
+    let decryption_settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    let group_session = bob
+        .store()
+        .with_transaction(async |tr| {
+            let res = bob
+                .decrypt_to_device_event(tr, &event, &mut Changes::default(), &decryption_settings)
+                .await?;
+            Ok(res)
+        })
+        .await
+        .unwrap()
+        .inbound_group_session
+        .unwrap();
+    bob.store().save_inbound_group_sessions(&[group_session]).await.unwrap();
+
+    let cases = [
+        (
+            "m.reaction",
+            json!({ "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" } }),
+        ),
+        (
+            "m.room.message",
+            json!({
+                "msgtype": "m.text",
+                "body": "on my way",
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$target" } }
+            }),
+        ),
+    ];
+    for (index, (event_type, content)) in cases.into_iter().enumerate() {
+        let result = alice
+            .encrypt_room_event_raw_with_relations(
+                room_id,
+                event_type,
+                &Raw::new(&content).unwrap().cast_unchecked(),
+                crate::EnvelopeRelations::Msc4392,
+            )
+            .await
+            .unwrap();
+        let clear = result.content.json().get().to_owned();
+        assert!(!clear.contains("m.relates_to") && !clear.contains("$target"), "{clear}");
+
+        let event = json!({
+            "event_id": format!("$event{index}:example.org"),
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "sender": alice.user_id(),
+            "type": "m.room.encrypted",
+            "content": result.content,
+        });
+        let event = json_convert(&event).unwrap();
+        let decryption_result =
+            bob.try_decrypt_room_event(&event, room_id, &decryption_settings).await.unwrap();
+        assert_let!(RoomEventDecryptionResult::Decrypted(decrypted) = decryption_result);
+        let decrypted: serde_json::Value = decrypted.event.deserialize_as().unwrap();
+        assert_eq!(decrypted["type"], event_type);
+        assert_eq!(decrypted["content"]["m.relates_to"], content["m.relates_to"], "{decrypted}");
+    }
+}
+
 /// Helper function to set up end-to-end Megolm encryption between two devices.
 ///
 /// Creates two devices, Alice and Bob, and has Alice create an outgoing Megolm

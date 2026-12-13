@@ -82,9 +82,9 @@ use crate::{
     gossiping::GossipMachine,
     identities::{Device, IdentityManager, UserDevices, user::UserIdentity},
     olm::{
-        Account, CrossSigningStatus, EncryptionSettings, IdentityKeys, InboundGroupSession,
-        KnownSenderData, OlmDecryptionInfo, PrivateCrossSigningIdentity, SenderData,
-        SenderDataFinder, SessionType, StaticAccountData,
+        Account, CrossSigningStatus, EncryptionSettings, EnvelopeRelations, IdentityKeys,
+        InboundGroupSession, KnownSenderData, OlmDecryptionInfo, PrivateCrossSigningIdentity,
+        SenderData, SenderDataFinder, SessionType, StaticAccountData,
     },
     session_manager::{GroupSessionManager, SessionManager},
     store::{
@@ -1246,13 +1246,39 @@ impl OlmMachine {
         event_type: &str,
         content: &Raw<AnyMessageLikeEventContent>,
     ) -> MegolmResult<RawEncryptionResult> {
-        self.inner.group_session_manager.encrypt(room_id, event_type, content).await.map(|result| {
-            RawEncryptionResult {
+        self.encrypt_room_event_raw_with_relations(
+            room_id,
+            event_type,
+            content,
+            EnvelopeRelations::Copied,
+        )
+        .await
+    }
+
+    /// [`OlmMachine::encrypt_room_event_raw`], with `relations` saying what
+    /// the clear `m.room.encrypted` envelope carries of the event's
+    /// `m.relates_to` (Filow patch 10, see [`EnvelopeRelations`]). The
+    /// ciphertext always holds the whole relation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a group session for the given room wasn't shared beforehand.
+    pub async fn encrypt_room_event_raw_with_relations(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+        relations: EnvelopeRelations,
+    ) -> MegolmResult<RawEncryptionResult> {
+        self.inner
+            .group_session_manager
+            .encrypt_with_relations(room_id, event_type, content, relations)
+            .await
+            .map(|result| RawEncryptionResult {
                 content: result.content,
                 encryption_info: self
                     .own_encryption_info(result.algorithm, result.session_id.to_string()),
-            }
-        })
+            })
     }
 
     fn own_encryption_info(

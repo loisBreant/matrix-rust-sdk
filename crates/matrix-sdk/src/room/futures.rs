@@ -403,7 +403,8 @@ async fn prepare_message_like_event<'a>(
         // no proof of which device sent it, so a client that only
         // trusts events from verified devices has to drop it. The
         // relation still goes in the clear envelope as well, as the
-        // spec requires for server-side aggregation.
+        // spec requires for server-side aggregation, unless the room
+        // keeps it in the ciphertext (Filow patch 10, below).
         trace!(
             room_id = ?room.room_id(),
             "Sending encrypted event because the room is encrypted.",
@@ -411,10 +412,19 @@ async fn prepare_message_like_event<'a>(
 
         ensure_room_encryption_ready(room).await?;
 
+        // Filow patch 10: how much of the relation the clear envelope
+        // carries, read once so a retry below encrypts alike.
+        let relations = if room.client.base_client().relations_kept_in_ciphertext(room.room_id()) {
+            matrix_sdk_base::crypto::EnvelopeRelations::Msc4392
+        } else {
+            matrix_sdk_base::crypto::EnvelopeRelations::Copied
+        };
+
         let mut result = {
             let olm = room.client.olm_machine().await;
             let olm = olm.as_ref().expect("Olm machine wasn't started");
-            olm.encrypt_room_event_raw(room.room_id(), event_type, &content).await?
+            olm.encrypt_room_event_raw_with_relations(room.room_id(), event_type, &content, relations)
+                .await?
         };
         // Filow patch 3: in a room whose keys go only to the own
         // user's devices, an event leaves only under a session no one
@@ -468,7 +478,14 @@ async fn prepare_message_like_event<'a>(
                 ensure_room_encryption_ready(room).await?;
                 let olm = room.client.olm_machine().await;
                 let olm = olm.as_ref().expect("Olm machine wasn't started");
-                result = olm.encrypt_room_event_raw(room.room_id(), event_type, &content).await?;
+                result = olm
+                    .encrypt_room_event_raw_with_relations(
+                        room.room_id(),
+                        event_type,
+                        &content,
+                        relations,
+                    )
+                    .await?;
             }
         }
         content = result.content.cast();

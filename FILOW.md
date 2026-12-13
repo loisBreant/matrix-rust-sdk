@@ -13,7 +13,8 @@ https://github.com/loisBreant/Filow/issues/1685 (patches 4 and 5),
 https://github.com/loisBreant/Filow/issues/1691 (patch 6),
 https://github.com/loisBreant/Filow/issues/1762 (patch 7),
 https://github.com/loisBreant/Filow/issues/223 (patch 8),
-https://github.com/loisBreant/Filow/issues/2101 (patch 9)
+https://github.com/loisBreant/Filow/issues/2101 (patch 9),
+https://github.com/loisBreant/Filow/issues/2286 (patch 10)
 
 ## Patch 1: encrypt reactions in encrypted rooms
 
@@ -537,6 +538,51 @@ reply's event ID while the decrypted payload still holds the quote, red
 without the patch). In Filow, `client_core/src/matrix/send.rs`'s
 `a_reply_leaves_encrypted_naming_the_message_it_answers` checks the
 envelope the homeserver receives.
+
+## Patch 10: keep reactions' and replies' relations inside the ciphertext (MSC4392)
+
+`matrix_sdk_crypto::EnvelopeRelations` (`Copied`, upstream's behaviour, or
+`Msc4392`), `OutboundGroupSession::encrypt_with_relations`,
+`GroupSessionManager::encrypt_with_relations` and
+`OlmMachine::encrypt_room_event_raw_with_relations`
+(`crates/matrix-sdk-crypto`); `BaseClient::keep_relations_in_ciphertext` /
+`relations_kept_in_ciphertext`, a per-room mark in memory shared with the
+client's copies (`crates/matrix-sdk-base/src/client.rs`);
+`Room::keep_relations_in_ciphertext` / `relations_kept_in_ciphertext`
+(`crates/matrix-sdk/src/room/mod.rs`). `SendRawMessageLikeEvent`
+(`room/futures.rs`) reads the mark once per send and encrypts with
+`Msc4392` in a marked room, the patch 3/7 retry included.
+
+Under `Msc4392`, after patch 9's allow-list, the envelope carries nothing
+for an `m.reaction`, nothing for a relation that names no `rel_type` (a
+plain reply), and drops `m.in_reply_to` and `is_falling_back` from what it
+keeps (a thread keeps `rel_type` and its root `event_id`); edits and
+references are copied as before. The plaintext always holds the whole
+relation. Upstream's `encrypt` and `encrypt_room_event_raw` still copy.
+
+### Why Filow needs it
+
+The copy tells the homeserver which message each reaction and reply
+answers, and the emoji. MSC4392 (matrix-spec-proposals#4392, open) moves it
+into the ciphertext. Every recipient a Filow room key reaches (Filow
+devices, matrix-sdk-crypto; mautrix-go bridges, `DecryptMegolmEvent`) reads
+the relation from the plaintext, so Filow marks each room after checking
+its key recipients. A client that reads relations only from the envelope
+(matrix-js-sdk) would lose them: never mark a room whose key reaches one.
+Filow ADR 0180.
+
+Tests: `outbound.rs`'s `msc4392` module (reaction, plain reply, thread,
+edit, reference, an annotation on another type; through
+`encrypt_with_relations`, no target or emoji in the envelope and the whole
+relation decrypted; `encrypt` still copies), `machine::tests::
+test_relations_kept_in_ciphertext_are_decrypted_whole` (a receiving
+`OlmMachine` gets the relation back with none in the envelope),
+`client::tests::test_relations_are_kept_in_ciphertext_only_in_marked_rooms`
+(matrix-sdk-base, `--features e2e-encryption`) and
+`tests/integration/encryption/relations_in_ciphertext.rs` (`cargo test -p
+matrix-sdk --features testing --test integration relations_in_ciphertext`:
+a marked room's reaction and reply leave with no clear relation, its edit
+keeps one, an unmarked room is unchanged). Nine mutations, each red.
 
 ## Dependency bump: rusqlite 0.42.0
 

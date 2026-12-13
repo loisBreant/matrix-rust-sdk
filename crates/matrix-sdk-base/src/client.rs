@@ -150,6 +150,12 @@ pub struct BaseClient {
     #[cfg(feature = "e2e-encryption")]
     room_key_recipient_bindings: Arc<SyncRwLock<BTreeMap<OwnedRoomId, RoomKeyRecipientBinding>>>,
 
+    /// The rooms whose encrypted events keep their relations inside the
+    /// ciphertext as MSC4392 has it (Filow patch 10, see
+    /// [`BaseClient::keep_relations_in_ciphertext`]).
+    #[cfg(feature = "e2e-encryption")]
+    relations_in_ciphertext_rooms: Arc<SyncRwLock<BTreeSet<OwnedRoomId>>>,
+
     /// The settings to use for decrypting events.
     #[cfg(feature = "e2e-encryption")]
     pub decryption_settings: DecryptionSettings,
@@ -248,6 +254,8 @@ impl BaseClient {
             #[cfg(feature = "e2e-encryption")]
             room_key_recipient_bindings: Default::default(),
             #[cfg(feature = "e2e-encryption")]
+            relations_in_ciphertext_rooms: Default::default(),
+            #[cfg(feature = "e2e-encryption")]
             decryption_settings: DecryptionSettings {
                 sender_device_trust_requirement: TrustRequirement::Untrusted,
             },
@@ -294,6 +302,7 @@ impl BaseClient {
             room_key_recipient_strategy: self.room_key_recipient_strategy.clone(),
             own_user_only_room_keys: self.own_user_only_room_keys.clone(),
             room_key_recipient_bindings: self.room_key_recipient_bindings.clone(),
+            relations_in_ciphertext_rooms: self.relations_in_ciphertext_rooms.clone(),
             decryption_settings: self.decryption_settings.clone(),
             handle_verification_events,
             #[cfg(feature = "unstable-msc4354")]
@@ -1225,6 +1234,28 @@ impl BaseClient {
         self.room_key_recipient_bindings.read().get(room_id).cloned()
     }
 
+    /// From now on, the encrypted events this client sends in `room_id`
+    /// keep their relation inside the ciphertext as MSC4392 has it (Filow
+    /// patch 10, `FILOW.md`): the clear envelope of a reaction or a plain
+    /// reply carries no `m.relates_to`, a thread message's carries only its
+    /// root. See [`matrix_sdk_crypto::EnvelopeRelations::Msc4392`].
+    ///
+    /// Every recipient of the room's key must read a relation from the
+    /// decrypted payload; a client that reads it only from the envelope
+    /// loses a reaction's target and a reply's quote. There is no way back
+    /// for as long as this client lives.
+    #[cfg(feature = "e2e-encryption")]
+    pub fn keep_relations_in_ciphertext(&self, room_id: &RoomId) {
+        self.relations_in_ciphertext_rooms.write().insert(room_id.to_owned());
+    }
+
+    /// Whether [`BaseClient::keep_relations_in_ciphertext`] was called for
+    /// `room_id`.
+    #[cfg(feature = "e2e-encryption")]
+    pub fn relations_kept_in_ciphertext(&self, room_id: &RoomId) -> bool {
+        self.relations_in_ciphertext_rooms.read().contains(room_id)
+    }
+
     /// Get the room with the given room id.
     ///
     /// # Arguments
@@ -1853,6 +1884,28 @@ mod tests {
             copy.room_key_recipient_binding(room_id),
             client.room_key_recipient_binding(room_id)
         );
+    }
+
+    /// Filow patch 10: the mark is per room and shared with the client's
+    /// copies.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_relations_are_kept_in_ciphertext_only_in_marked_rooms() {
+        let room_id = room_id!("!portal:example.org");
+        let other_room_id = room_id!("!chat:example.org");
+        let client = logged_in_base_client(Some(user_id!("@alice:example.org"))).await;
+        assert!(!client.relations_kept_in_ciphertext(room_id));
+
+        client.keep_relations_in_ciphertext(room_id);
+
+        assert!(client.relations_kept_in_ciphertext(room_id));
+        assert!(!client.relations_kept_in_ciphertext(other_room_id));
+        let copy = client
+            .clone_with_in_memory_state_store(CrossProcessLockConfig::SingleProcess, false)
+            .await
+            .unwrap();
+        assert!(copy.relations_kept_in_ciphertext(room_id));
+        assert!(!copy.relations_kept_in_ciphertext(other_room_id));
     }
 
     #[async_test]
