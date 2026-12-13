@@ -582,7 +582,9 @@ test_relations_kept_in_ciphertext_are_decrypted_whole` (a receiving
 `tests/integration/encryption/relations_in_ciphertext.rs` (`cargo test -p
 matrix-sdk --features testing --test integration relations_in_ciphertext`:
 a marked room's reaction and reply leave with no clear relation, its edit
-keeps one, an unmarked room is unchanged). Nine mutations, each red.
+keeps one, an unmarked room is unchanged; a reaction that patch 7's check
+sends back to be encrypted again keeps its relation hidden). Ten mutations,
+each red, the retry's own argument included.
 
 ## Dependency bump: rusqlite 0.42.0
 
