@@ -317,7 +317,12 @@ pub(crate) mod tests {
 
         let decrypted: Value = json_convert(&decrypted).unwrap();
         let relation = decrypted.get("content").and_then(|c| c.get("m.relates_to"));
-        assert!(relation.is_some(), "The decrypted event should contain a relation");
+        if cfg!(feature = "plaintext-relations-only") {
+            // Filow patch 11: the clear copy is the homeserver's to write.
+            assert!(relation.is_none(), "A clear-only relation was believed");
+        } else {
+            assert!(relation.is_some(), "The decrypted event should contain a relation");
+        }
     }
 
     #[async_test]

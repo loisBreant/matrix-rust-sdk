@@ -958,6 +958,89 @@ async fn test_relations_kept_in_ciphertext_are_decrypted_whole() {
     }
 }
 
+/// Filow patch 11: a relation the homeserver adds to the clear envelope of an
+/// event whose plaintext has none. Upstream copies it into the decrypted
+/// content; with `plaintext-relations-only` the decrypted content carries
+/// none. A relation in the plaintext wins over a clear one either way.
+#[async_test]
+async fn test_a_relation_only_in_the_clear_envelope_is_believed_only_upstream() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    let room_id = room_id!("!test:example.org");
+    let to_device_requests = alice
+        .share_room_key(room_id, iter::once(bob.user_id()), EncryptionSettings::default())
+        .await
+        .unwrap();
+    let event = ToDeviceEvent::new(
+        alice.user_id().to_owned(),
+        to_device_requests_to_content(to_device_requests),
+    );
+    let decryption_settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    let group_session = bob
+        .store()
+        .with_transaction(async |tr| {
+            let res = bob
+                .decrypt_to_device_event(tr, &event, &mut Changes::default(), &decryption_settings)
+                .await?;
+            Ok(res)
+        })
+        .await
+        .unwrap()
+        .inbound_group_session
+        .unwrap();
+    bob.store().save_inbound_group_sessions(&[group_session]).await.unwrap();
+
+    let decrypt_with_clear = async |index: usize,
+                                    plaintext: serde_json::Value,
+                                    event_type: &str| {
+        let result = alice
+            .encrypt_room_event_raw(
+                room_id,
+                event_type,
+                &Raw::new(&plaintext).unwrap().cast_unchecked(),
+            )
+            .await
+            .unwrap();
+        let mut envelope: serde_json::Value = result.content.deserialize_as().unwrap();
+        // The homeserver's addition.
+        envelope["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": "$forged" } });
+        let event = json!({
+            "event_id": format!("$event{index}:example.org"),
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "sender": alice.user_id(),
+            "type": "m.room.encrypted",
+            "content": envelope,
+        });
+        let result = bob
+            .try_decrypt_room_event(&json_convert(&event).unwrap(), room_id, &decryption_settings)
+            .await
+            .unwrap();
+        assert_let!(RoomEventDecryptionResult::Decrypted(decrypted) = result);
+        decrypted.event.deserialize_as::<serde_json::Value>().unwrap()
+    };
+
+    let plain =
+        decrypt_with_clear(0, json!({ "msgtype": "m.text", "body": "hi" }), "m.room.message").await;
+    if cfg!(feature = "plaintext-relations-only") {
+        assert!(plain["content"].get("m.relates_to").is_none(), "{plain}");
+    } else {
+        assert_eq!(plain["content"]["m.relates_to"]["m.in_reply_to"]["event_id"], "$forged");
+    }
+
+    let reply = decrypt_with_clear(
+        1,
+        json!({
+            "msgtype": "m.text",
+            "body": "yes",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$genuine" } }
+        }),
+        "m.room.message",
+    )
+    .await;
+    assert_eq!(reply["content"]["m.relates_to"]["m.in_reply_to"]["event_id"], "$genuine");
+}
+
 /// Helper function to set up end-to-end Megolm encryption between two devices.
 ///
 /// Creates two devices, Alice and Bob, and has Alice create an outgoing Megolm

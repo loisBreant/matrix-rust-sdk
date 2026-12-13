@@ -28,6 +28,9 @@ automatic-room-key-forwarding = []
 # Filow patch 5: answer no `m.secret.request`, whoever asks. Filow devices
 # share secrets only through secret storage, opened with the account key.
 refuse-secret-requests = []
+# Filow patch 11: believe an encrypted event's `m.relates_to` only from its
+# decrypted plaintext, never from the clear envelope the homeserver can edit.
+plaintext-relations-only = []
 experimental-send-custom-to-device = []
 
 # Enable experimental support for encrypting state events; see
