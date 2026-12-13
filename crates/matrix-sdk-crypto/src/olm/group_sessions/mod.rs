@@ -25,8 +25,8 @@ pub use forwarder_data::ForwarderData;
 pub use inbound::{InboundGroupSession, PickledInboundGroupSession};
 pub(crate) use outbound::ShareState;
 pub use outbound::{
-    EncryptionSettings, OutboundGroupSession, OutboundGroupSessionEncryptionResult,
-    PickledOutboundGroupSession, ShareInfo,
+    EncryptionSettings, EnvelopeRelations, OutboundGroupSession,
+    OutboundGroupSessionEncryptionResult, PickledOutboundGroupSession, ShareInfo,
 };
 pub use sender_data::{KnownSenderData, SenderData, SenderDataType};
 use thiserror::Error;

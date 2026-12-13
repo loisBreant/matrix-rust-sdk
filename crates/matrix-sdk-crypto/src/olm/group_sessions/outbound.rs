@@ -581,6 +581,25 @@ impl OutboundGroupSession {
         event_type: &str,
         content: &Raw<AnyMessageLikeEventContent>,
     ) -> OutboundGroupSessionEncryptionResult {
+        self.encrypt_with_relations(event_type, content, EnvelopeRelations::Copied).await
+    }
+
+    /// Encrypt a room message for the given room, with `relations` saying
+    /// how much of its `m.relates_to` the clear envelope carries (Filow
+    /// patch 10, see [`EnvelopeRelations`]).
+    ///
+    /// The plaintext inside the ciphertext always holds the whole
+    /// `m.relates_to`; only the copy outside it changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the content can't be serialized.
+    pub async fn encrypt_with_relations(
+        &self,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+        relations: EnvelopeRelations,
+    ) -> OutboundGroupSessionEncryptionResult {
         #[derive(Serialize)]
         struct Payload<'a> {
             #[serde(rename = "type")]
@@ -594,7 +613,8 @@ impl OutboundGroupSession {
         let relates_to = content
             .get_field::<serde_json::Value>("m.relates_to")
             .expect("serde_json::Value deserialization with valid JSON input never fails")
-            .and_then(clear_relation);
+            .and_then(clear_relation)
+            .and_then(|relation| relations.envelope_relation(event_type, relation));
 
         self.encrypt_inner(&payload, relates_to).await
     }
@@ -903,6 +923,64 @@ pub struct PickledOutboundGroupSession {
     pub requests: BTreeMap<OwnedTransactionId, (Arc<ToDeviceRequest>, ShareInfoSet)>,
 }
 
+/// How much of an encrypted event's `m.relates_to` goes in the clear
+/// `m.room.encrypted` envelope as well as inside the ciphertext (Filow
+/// patch 10).
+///
+/// Either way, the plaintext inside the ciphertext holds the whole relation,
+/// and a recipient that reads the relation from the decrypted payload (this
+/// crate's `InboundGroupSession::decrypt`, mautrix-go's
+/// `DecryptMegolmEvent`) sees no difference. A recipient that reads it only
+/// from the clear envelope (matrix-js-sdk's `MatrixEvent::getRelation` and
+/// `replyEventId`) loses a reaction's target and a reply's quote under
+/// [`EnvelopeRelations::Msc4392`], so a client picks it only for a room whose
+/// key reaches no such recipient.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnvelopeRelations {
+    /// The relation is copied into the envelope, as the client-server API
+    /// has it for server-side aggregation (patch 9 still keeps only the
+    /// relation's own fields). Upstream's behaviour.
+    #[default]
+    Copied,
+    /// The envelope carries only what MSC4392 (encrypted reactions and
+    /// replies) leaves in it: nothing for an `m.reaction`; nothing for a
+    /// plain reply, whose relation is only `m.in_reply_to`; a thread
+    /// message keeps `rel_type` and `event_id` but not `m.in_reply_to` or
+    /// `is_falling_back`; any other relation (an edit, a reference) is
+    /// copied as before.
+    Msc4392,
+}
+
+impl EnvelopeRelations {
+    /// The relation the envelope of an `event_type` event carries, from the
+    /// `clear` relation patch 9 kept.
+    fn envelope_relation(
+        self,
+        event_type: &str,
+        clear: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        match self {
+            Self::Copied => Some(clear),
+            // "The unencrypted payload SHOULD NOT include m.relates_to at
+            // all" for a reaction.
+            Self::Msc4392 if event_type == "m.reaction" => None,
+            Self::Msc4392 => {
+                let serde_json::Value::Object(mut relation) = clear else {
+                    return None;
+                };
+                // A reply's fields stay inside the ciphertext whatever else
+                // the relation holds.
+                relation.remove("m.in_reply_to");
+                relation.remove("is_falling_back");
+                // What is left is a relation the homeserver aggregates (a
+                // thread, an edit, a reference) only if it names its type; a
+                // plain reply leaves nothing.
+                relation.contains_key("rel_type").then_some(serde_json::Value::Object(relation))
+            }
+        }
+    }
+}
+
 /// The part of an event's `m.relates_to` that is copied out of the
 /// ciphertext into the clear envelope (Filow patch 9).
 ///
@@ -1101,6 +1179,201 @@ mod tests {
             assert_eq!(
                 payload["content"]["m.relates_to"]["m.in_reply_to"]["com.beeper.quote"]["body"],
                 "the quoted secret"
+            );
+        }
+    }
+
+    /// Filow patch 10: what the clear envelope carries of a relation under
+    /// MSC4392.
+    mod msc4392 {
+        use matrix_sdk_test::async_test;
+        use ruma::{device_id, room_id, serde::Raw, user_id};
+        use serde_json::{Value, json};
+
+        use super::super::EnvelopeRelations;
+        use crate::{
+            Account, EncryptionSettings, olm::SenderData,
+            types::events::room::encrypted::RoomEventEncryptionScheme,
+        };
+
+        fn envelope(event_type: &str, relation: Value) -> Option<Value> {
+            EnvelopeRelations::Msc4392.envelope_relation(event_type, relation)
+        }
+
+        #[test]
+        fn test_a_reaction_leaves_no_clear_relation() {
+            let reaction = json!({ "rel_type": "m.annotation", "event_id": "$t", "key": "👍" });
+            assert_eq!(envelope("m.reaction", reaction.clone()), None);
+            assert_eq!(
+                EnvelopeRelations::Copied.envelope_relation("m.reaction", reaction.clone()),
+                Some(reaction),
+                "upstream's copy is unchanged"
+            );
+        }
+
+        #[test]
+        fn test_a_plain_reply_leaves_no_clear_relation() {
+            assert_eq!(
+                envelope("m.room.message", json!({ "m.in_reply_to": { "event_id": "$t" } })),
+                None
+            );
+            assert_eq!(
+                envelope(
+                    "m.room.message",
+                    json!({ "m.in_reply_to": { "event_id": "$t" }, "is_falling_back": false })
+                ),
+                None
+            );
+            // Whatever the reply's event type.
+            assert_eq!(
+                envelope("m.sticker", json!({ "m.in_reply_to": { "event_id": "$t" } })),
+                None
+            );
+        }
+
+        #[test]
+        fn test_a_thread_message_keeps_only_its_root_in_the_clear() {
+            let thread = json!({
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "is_falling_back": true,
+                "m.in_reply_to": { "event_id": "$last" }
+            });
+            assert_eq!(
+                envelope("m.room.message", thread),
+                Some(json!({ "rel_type": "m.thread", "event_id": "$root" }))
+            );
+        }
+
+        #[test]
+        fn test_other_relations_are_copied_as_before() {
+            let edit = json!({ "rel_type": "m.replace", "event_id": "$t" });
+            assert_eq!(envelope("m.room.message", edit.clone()), Some(edit));
+            let vote = json!({ "rel_type": "m.reference", "event_id": "$poll" });
+            assert_eq!(envelope("org.matrix.msc3381.poll.response", vote.clone()), Some(vote));
+            // MSC4392 strips by event type: an annotation another type
+            // carries is not a reaction.
+            let annotation = json!({ "rel_type": "m.annotation", "event_id": "$t", "key": "k" });
+            assert_eq!(envelope("org.example.tag", annotation.clone()), Some(annotation));
+        }
+
+        /// A reaction encrypted under MSC4392: the homeserver sees no target
+        /// and no emoji, and the recipient still decrypts the whole relation.
+        #[async_test]
+        async fn test_an_encrypted_reaction_names_nothing_outside_the_ciphertext() {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("DEVICEID"))
+                    .static_data;
+            let room = room_id!("!test_room:example.org");
+            let (outbound, inbound) = account
+                .create_group_session_pair(
+                    room,
+                    EncryptionSettings::default(),
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+            let content = json!({
+                "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" }
+            });
+            let raw = Raw::new(&content).unwrap().cast_unchecked();
+
+            let copied = outbound
+                .encrypt_with_relations("m.reaction", &raw, EnvelopeRelations::Copied)
+                .await;
+            let hidden = outbound
+                .encrypt_with_relations("m.reaction", &raw, EnvelopeRelations::Msc4392)
+                .await;
+
+            let copied: Value = serde_json::from_str(copied.content.json().get()).unwrap();
+            assert_eq!(copied["m.relates_to"]["event_id"], "$target", "the control copies it");
+            let clear = hidden.content.json().get().to_owned();
+            let envelope: Value = serde_json::from_str(&clear).unwrap();
+            assert!(envelope.get("m.relates_to").is_none(), "{envelope}");
+            assert!(!clear.contains("$target") && !clear.contains("🦉"), "{clear}");
+            assert!(!clear.contains("m.annotation"), "{clear}");
+            let RoomEventEncryptionScheme::MegolmV1AesSha2(scheme) =
+                hidden.content.deserialize().unwrap().scheme
+            else {
+                panic!("a Megolm v1 envelope");
+            };
+            let decrypted = inbound.decrypt_helper(&scheme.ciphertext).await.unwrap();
+            let payload: Value = serde_json::from_slice(&decrypted.plaintext).unwrap();
+            assert_eq!(payload["type"], "m.reaction");
+            assert_eq!(
+                payload["content"]["m.relates_to"],
+                json!({ "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" })
+            );
+        }
+
+        /// A plain reply encrypted under MSC4392 names no target in the clear.
+        #[async_test]
+        async fn test_an_encrypted_reply_names_no_target_outside_the_ciphertext() {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("DEVICEID"))
+                    .static_data;
+            let room = room_id!("!test_room:example.org");
+            let (outbound, inbound) = account
+                .create_group_session_pair(
+                    room,
+                    EncryptionSettings::default(),
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+            let content = json!({
+                "msgtype": "m.text",
+                "body": "on my way",
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$target" } }
+            });
+
+            let encrypted = outbound
+                .encrypt_with_relations(
+                    "m.room.message",
+                    &Raw::new(&content).unwrap().cast_unchecked(),
+                    EnvelopeRelations::Msc4392,
+                )
+                .await;
+
+            let clear = encrypted.content.json().get().to_owned();
+            assert!(!clear.contains("m.relates_to") && !clear.contains("$target"), "{clear}");
+            let RoomEventEncryptionScheme::MegolmV1AesSha2(scheme) =
+                encrypted.content.deserialize().unwrap().scheme
+            else {
+                panic!("a Megolm v1 envelope");
+            };
+            let decrypted = inbound.decrypt_helper(&scheme.ciphertext).await.unwrap();
+            let payload: Value = serde_json::from_slice(&decrypted.plaintext).unwrap();
+            assert_eq!(payload["content"]["m.relates_to"]["m.in_reply_to"]["event_id"], "$target");
+        }
+
+        /// `encrypt` keeps upstream's copy, so nothing changes for a caller
+        /// that does not ask.
+        #[async_test]
+        async fn test_encrypt_still_copies_the_relation() {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("DEVICEID"))
+                    .static_data;
+            let room = room_id!("!test_room:example.org");
+            let (outbound, _) = account
+                .create_group_session_pair(
+                    room,
+                    EncryptionSettings::default(),
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+            let content = json!({
+                "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" }
+            });
+
+            let encrypted =
+                outbound.encrypt("m.reaction", &Raw::new(&content).unwrap().cast_unchecked()).await;
+
+            let envelope: Value = serde_json::from_str(encrypted.content.json().get()).unwrap();
+            assert_eq!(
+                envelope["m.relates_to"],
+                json!({ "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" })
             );
         }
     }

@@ -2488,6 +2488,31 @@ impl Room {
         self.client.base_client().room_key_recipient_binding(self.room_id())
     }
 
+    /// From now on, the encrypted events this client sends in this room keep
+    /// their relation inside the ciphertext as MSC4392 (encrypted reactions
+    /// and replies) has it (Filow patch 10, `FILOW.md`): the clear envelope
+    /// of a reaction or a plain reply carries no `m.relates_to`, a thread
+    /// message's carries only its `rel_type` and root `event_id`, and any
+    /// other relation is copied as before. The plaintext inside the
+    /// ciphertext always holds the whole relation.
+    ///
+    /// Call it only for a room whose key reaches no recipient that reads a
+    /// relation from the clear envelope alone (matrix-js-sdk does): such a
+    /// recipient would lose a reaction's target and a reply's quote. The
+    /// homeserver no longer aggregates those relations, nor refuses the same
+    /// reaction twice. There is no way back for as long as the client lives.
+    #[cfg(feature = "e2e-encryption")]
+    pub fn keep_relations_in_ciphertext(&self) {
+        self.client.base_client().keep_relations_in_ciphertext(self.room_id());
+    }
+
+    /// Whether [`Room::keep_relations_in_ciphertext`] was called for this
+    /// room (Filow patch 10).
+    #[cfg(feature = "e2e-encryption")]
+    pub fn relations_kept_in_ciphertext(&self) -> bool {
+        self.client.base_client().relations_kept_in_ciphertext(self.room_id())
+    }
+
     /// Share a group session for a room.
     ///
     /// # Panics

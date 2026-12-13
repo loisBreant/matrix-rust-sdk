@@ -54,8 +54,9 @@ use crate::{
     error::{EventError, MegolmResult, OlmResult},
     identities::device::MaybeEncryptedRoomKey,
     olm::{
-        InboundGroupSession, OutboundGroupSession, OutboundGroupSessionEncryptionResult,
-        SenderData, SenderDataFinder, Session, ShareInfo, ShareState,
+        EnvelopeRelations, InboundGroupSession, OutboundGroupSession,
+        OutboundGroupSessionEncryptionResult, SenderData, SenderDataFinder, Session, ShareInfo,
+        ShareState,
     },
     store::{CryptoStoreWrapper, Result as StoreResult, Store, types::Changes},
     types::{
@@ -274,12 +275,24 @@ impl GroupSessionManager {
         event_type: &str,
         content: &Raw<AnyMessageLikeEventContent>,
     ) -> MegolmResult<OutboundGroupSessionEncryptionResult> {
+        self.encrypt_with_relations(room_id, event_type, content, EnvelopeRelations::Copied).await
+    }
+
+    /// [`GroupSessionManager::encrypt`], with `relations` saying what the
+    /// clear envelope carries of the event's `m.relates_to` (Filow patch 10).
+    pub async fn encrypt_with_relations(
+        &self,
+        room_id: &RoomId,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+        relations: EnvelopeRelations,
+    ) -> MegolmResult<OutboundGroupSessionEncryptionResult> {
         let session =
             self.sessions.get_or_load(room_id).await.expect("Session wasn't created nor shared");
 
         assert!(!session.expired(), "Session expired");
 
-        let result = session.encrypt(event_type, content).await;
+        let result = session.encrypt_with_relations(event_type, content, relations).await;
 
         let mut changes = Changes::default();
         changes.outbound_group_sessions.push(session);
