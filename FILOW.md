@@ -14,7 +14,8 @@ https://github.com/loisBreant/Filow/issues/1691 (patch 6),
 https://github.com/loisBreant/Filow/issues/1762 (patch 7),
 https://github.com/loisBreant/Filow/issues/223 (patch 8),
 https://github.com/loisBreant/Filow/issues/2101 (patch 9),
-https://github.com/loisBreant/Filow/issues/2286 (patch 10)
+https://github.com/loisBreant/Filow/issues/2286 (patch 10),
+https://github.com/loisBreant/Filow/issues/2290 (patch 11)
 
 ## Patch 1: encrypt reactions in encrypted rooms
 
@@ -585,6 +586,34 @@ a marked room's reaction and reply leave with no clear relation, its edit
 keeps one, an unmarked room is unchanged; a reaction that patch 7's check
 sends back to be encrypted again keeps its relation hidden). Ten mutations,
 each red, the retry's own argument included.
+
+## Patch 11: believe an encrypted event's relation only from its plaintext
+
+Feature `plaintext-relations-only` of matrix-sdk-crypto (off by default):
+`InboundGroupSession::decrypt` (`olm/group_sessions/inbound.rs`) no longer
+copies the clear envelope's `m.relates_to` into a decrypted content that has
+none. It is the receiving half of patch 10: a sender under `Msc4392`
+leaves the relation only in the plaintext, which is the only copy this
+patch believes.
+
+### Why Filow needs it
+
+The clear copy is outside the ciphertext, so the homeserver can add one to
+any encrypted event: a forged `m.in_reply_to` quote, an `m.replace` making a
+message an edit of another, an annotation giving a reaction a target. Every
+sender Filow decrypts (matrix-sdk-crypto, mautrix-go) puts the relation in
+the plaintext, so a relation only in the clear is never the sender's.
+Upstream merges it for senders that leave it out of the plaintext. Filow
+issue 2290; client_core turns the feature on, and
+`scripts/matrix-sdk-patch.mjs` fails if it stops doing so.
+
+Tests: `machine::tests::test_a_relation_only_in_the_clear_envelope_is_believed_only_upstream`
+(a forged clear reply is dropped with the feature and believed without it;
+a plaintext relation wins either way) and upstream's
+`olm::tests::test_relates_to_decryption`, inverted under the feature. Run
+both ways: `cargo test -p matrix-sdk-crypto --lib` with and without
+`--features plaintext-relations-only`. In Filow, `client_core`'s
+`a_relation_only_in_the_clear_envelope_is_not_believed` (trust.rs).
 
 ## Dependency bump: rusqlite 0.42.0
 
