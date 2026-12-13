@@ -593,7 +593,8 @@ impl OutboundGroupSession {
 
         let relates_to = content
             .get_field::<serde_json::Value>("m.relates_to")
-            .expect("serde_json::Value deserialization with valid JSON input never fails");
+            .expect("serde_json::Value deserialization with valid JSON input never fails")
+            .and_then(clear_relation);
 
         self.encrypt_inner(&payload, relates_to).await
     }
@@ -902,6 +903,45 @@ pub struct PickledOutboundGroupSession {
     pub requests: BTreeMap<OwnedTransactionId, (Arc<ToDeviceRequest>, ShareInfoSet)>,
 }
 
+/// The part of an event's `m.relates_to` that is copied out of the
+/// ciphertext into the clear envelope (Filow patch 9).
+///
+/// The spec has a client copy `m.relates_to` into the envelope so the
+/// homeserver can aggregate relations, and upstream copies the whole object
+/// byte for byte. A client may put content in it, such as
+/// `m.in_reply_to.com.beeper.quote` (the quoted message's content, which
+/// mautrix bridges read instead of fetching and decrypting the quoted event),
+/// which would then reach the homeserver in plaintext. Only the fields the
+/// spec's relations need are kept: `rel_type`, `event_id`, `key`,
+/// `is_falling_back` and `m.in_reply_to.event_id`, each only with the JSON
+/// type the spec gives it. Anything else stays inside the ciphertext only.
+/// mautrix-go drops `com.beeper.quote` from its envelope the same way
+/// (`crypto/encryptmegolm.go`, v0.33.0).
+fn clear_relation(relates_to: serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value};
+
+    let Value::Object(relation) = relates_to else {
+        return None;
+    };
+    let mut clear = Map::new();
+    for field in ["rel_type", "event_id", "key"] {
+        if let Some(value @ Value::String(_)) = relation.get(field) {
+            clear.insert(field.to_owned(), value.clone());
+        }
+    }
+    if let Some(value @ Value::Bool(_)) = relation.get("is_falling_back") {
+        clear.insert("is_falling_back".to_owned(), value.clone());
+    }
+    if let Some(event_id @ Value::String(_)) =
+        relation.get("m.in_reply_to").and_then(|reply| reply.get("event_id"))
+    {
+        let mut reply = Map::new();
+        reply.insert("event_id".to_owned(), event_id.clone());
+        clear.insert("m.in_reply_to".to_owned(), Value::Object(reply));
+    }
+    (!clear.is_empty()).then_some(Value::Object(clear))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -941,6 +981,128 @@ mod tests {
 
         assert_eq!(settings.rotation_period, Duration::from_millis(3600));
         assert_eq!(settings.rotation_period_msgs, 500);
+    }
+
+    /// Filow patch 9: only the relation's own fields reach the clear
+    /// envelope.
+    mod clear_relation {
+        use matrix_sdk_test::async_test;
+        use ruma::{device_id, room_id, serde::Raw, user_id};
+        use serde_json::{Value, json};
+
+        use super::super::clear_relation;
+        use crate::{
+            Account, EncryptionSettings, olm::SenderData,
+            types::events::room::encrypted::RoomEventEncryptionScheme,
+        };
+
+        #[test]
+        fn test_a_reply_quote_stays_out_of_the_clear_relation() {
+            let relation = json!({
+                "m.in_reply_to": {
+                    "event_id": "$target",
+                    "com.beeper.quote": { "msgtype": "m.text", "body": "the quoted secret" },
+                    "com.beeper.cross_room_id": "!other:example.org"
+                }
+            });
+            assert_eq!(
+                clear_relation(relation),
+                Some(json!({ "m.in_reply_to": { "event_id": "$target" } }))
+            );
+        }
+
+        #[test]
+        fn test_the_spec_relation_fields_are_kept() {
+            let thread = json!({
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "is_falling_back": true,
+                "m.in_reply_to": { "event_id": "$last" }
+            });
+            assert_eq!(clear_relation(thread.clone()), Some(thread));
+            let reaction = json!({ "rel_type": "m.annotation", "event_id": "$t", "key": "👍" });
+            assert_eq!(clear_relation(reaction.clone()), Some(reaction));
+            let edit = json!({ "rel_type": "m.replace", "event_id": "$t" });
+            assert_eq!(clear_relation(edit.clone()), Some(edit));
+        }
+
+        #[test]
+        fn test_unknown_fields_and_wrong_types_are_dropped() {
+            let relation = json!({
+                "rel_type": "m.reference",
+                "event_id": "$t",
+                "key": 7,
+                "is_falling_back": "yes",
+                "org.example.text": "secret",
+                "m.in_reply_to": { "event_id": 42, "body": "secret" }
+            });
+            assert_eq!(
+                clear_relation(relation),
+                Some(json!({ "rel_type": "m.reference", "event_id": "$t" }))
+            );
+        }
+
+        #[test]
+        fn test_nothing_left_means_no_clear_relation() {
+            assert_eq!(clear_relation(json!({ "org.example.text": "secret" })), None);
+            assert_eq!(clear_relation(json!({ "m.in_reply_to": "$t" })), None);
+            assert_eq!(clear_relation(json!("$t")), None);
+            assert_eq!(clear_relation(json!(["$t"])), None);
+            assert_eq!(clear_relation(Value::Null), None);
+        }
+
+        /// Through `encrypt`: the envelope carries only the reply's event ID,
+        /// and the quote is still inside the ciphertext for the recipients.
+        #[async_test]
+        async fn test_an_encrypted_reply_keeps_its_quote_inside_the_ciphertext() {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("DEVICEID"))
+                    .static_data;
+            let room = room_id!("!test_room:example.org");
+            let (outbound, inbound) = account
+                .create_group_session_pair(
+                    room,
+                    EncryptionSettings::default(),
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+            let content = json!({
+                "msgtype": "m.text",
+                "body": "on my way",
+                "m.relates_to": {
+                    "m.in_reply_to": {
+                        "event_id": "$target",
+                        "com.beeper.quote": { "msgtype": "m.text", "body": "the quoted secret" }
+                    }
+                }
+            });
+
+            let encrypted = outbound
+                .encrypt("m.room.message", &Raw::new(&content).unwrap().cast_unchecked())
+                .await;
+
+            let envelope: Value = serde_json::from_str(encrypted.content.json().get()).unwrap();
+            assert_eq!(
+                envelope["m.relates_to"],
+                json!({ "m.in_reply_to": { "event_id": "$target" } })
+            );
+            assert!(
+                !encrypted.content.json().get().contains("the quoted secret"),
+                "the quote never reaches the envelope: {envelope}"
+            );
+            let RoomEventEncryptionScheme::MegolmV1AesSha2(scheme) =
+                encrypted.content.deserialize().unwrap().scheme
+            else {
+                panic!("a Megolm v1 envelope");
+            };
+            let decrypted = inbound.decrypt_helper(&scheme.ciphertext).await.unwrap();
+            let payload: Value = serde_json::from_slice(&decrypted.plaintext).unwrap();
+            assert_eq!(
+                payload["content"]["m.relates_to"]["m.in_reply_to"]["com.beeper.quote"]["body"],
+                "the quoted secret"
+            );
+        }
     }
 
     /// Ensure that the `ShareState` PartialOrd instance orders according to

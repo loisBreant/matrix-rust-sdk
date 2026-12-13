@@ -12,7 +12,8 @@ https://github.com/loisBreant/Filow/issues/1560 (patch 3),
 https://github.com/loisBreant/Filow/issues/1685 (patches 4 and 5),
 https://github.com/loisBreant/Filow/issues/1691 (patch 6),
 https://github.com/loisBreant/Filow/issues/1762 (patch 7),
-https://github.com/loisBreant/Filow/issues/223 (patch 8)
+https://github.com/loisBreant/Filow/issues/223 (patch 8),
+https://github.com/loisBreant/Filow/issues/2101 (patch 9)
 
 ## Patch 1: encrypt reactions in encrypted rooms
 
@@ -505,6 +506,37 @@ Filow, `client_core/src/matrix/trust.rs`'s
 `a_replayed_megolm_message_or_reaction_is_stored_once` replays a real
 Megolm ciphertext under fresh event IDs through a sync and is red without
 the patch.
+
+## Patch 9: copy only the relation's own fields into the clear envelope
+
+`crates/matrix-sdk-crypto/src/olm/group_sessions/outbound.rs`,
+`OutboundGroupSession::encrypt`: the `m.relates_to` copied out of the
+ciphertext into the `m.room.encrypted` envelope keeps only `rel_type`,
+`event_id`, `key`, `is_falling_back` and `m.in_reply_to.event_id`, each
+only with its spec JSON type (`clear_relation`). The plaintext inside the
+ciphertext is unchanged, so recipients still read the whole relation, and a
+relation with none of those fields leaves no clear `m.relates_to` at all.
+
+### Why Filow needs it
+
+Upstream copies the event's `m.relates_to` byte for byte. Filow's replies
+carry the quoted message's content in
+`m.relates_to.m.in_reply_to.com.beeper.quote`, which mautrix bridges read
+instead of fetching and decrypting the quoted event (Filow ADR 0161,
+phase 1: a bridge whose old keys are deleted can no longer decrypt it).
+Copied out, the quote would reach the homeserver in plaintext. mautrix-go
+drops that one field from its envelope (`crypto/encryptmegolm.go`,
+v0.33.0); this patch keeps an allow-list instead, so no other field a
+client adds can leak the same way.
+
+Tests: the `clear_relation` module in `outbound.rs`'s tests (a reply's
+quote and cross-room ID dropped; thread, reaction and edit relations kept
+whole; unknown fields and wrong JSON types dropped; nothing left gives no
+envelope relation; and through `encrypt`, the envelope holds only the
+reply's event ID while the decrypted payload still holds the quote, red
+without the patch). In Filow, `client_core/src/matrix/send.rs`'s
+`a_reply_leaves_encrypted_naming_the_message_it_answers` checks the
+envelope the homeserver receives.
 
 ## Dependency bump: rusqlite 0.42.0
 
