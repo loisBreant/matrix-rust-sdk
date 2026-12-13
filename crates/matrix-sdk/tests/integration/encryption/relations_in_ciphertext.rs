@@ -1,8 +1,13 @@
 //! Filow patch 10: `Room::keep_relations_in_ciphertext`. In a marked room, a
 //! reaction or a plain reply leaves with no relation in its clear envelope,
-//! as MSC4392 has it; edits keep theirs; an unmarked room is unchanged.
+//! as MSC4392 has it; edits keep theirs; an unmarked room is unchanged; and
+//! an event encrypted again by patch 3/7's retry is encrypted alike.
 
-use matrix_sdk::{Client, test_utils::mocks::MatrixMockServer};
+use std::{sync::Arc, time::Duration};
+
+use matrix_sdk::{
+    Client, encryption::RoomKeyRecipientBinding, test_utils::mocks::MatrixMockServer,
+};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     RoomId, RoomVersionId, event_id,
@@ -15,13 +20,18 @@ use ruma::{
 };
 use serde_json::{Value, json};
 use wiremock::{
-    Mock, ResponseTemplate,
+    Mock, Request, Respond, ResponseTemplate,
     matchers::{method, path_regex},
 };
 
 /// Alice and Bob, both with a device each other knows, in two encrypted
 /// rooms.
 async fn alice_in_rooms(server: &MatrixMockServer, rooms: &[&RoomId]) -> Client {
+    alice_and_bob_in_rooms(server, rooms).await.0
+}
+
+/// [`alice_in_rooms`], with Bob's client too.
+async fn alice_and_bob_in_rooms(server: &MatrixMockServer, rooms: &[&RoomId]) -> (Client, Client) {
     server.mock_crypto_endpoints_preset().await;
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     let alice_id = alice.user_id().unwrap().to_owned();
@@ -54,7 +64,7 @@ async fn alice_in_rooms(server: &MatrixMockServer, rooms: &[&RoomId]) -> Client 
             }
         })
         .await;
-    alice
+    (alice, bob)
 }
 
 /// The clear body of every encrypted event sent to `room_id` so far, in
@@ -121,4 +131,78 @@ async fn test_a_marked_room_sends_reactions_and_replies_with_no_clear_relation()
         json!({ "rel_type": "m.annotation", "event_id": "$target", "key": "🦉" })
     );
     assert_eq!(control[1].1["m.relates_to"], json!({ "m.in_reply_to": { "event_id": "$target" } }));
+}
+
+/// Answers the first `/sendToDevice` only after `delay`, and notifies
+/// `reached` when it arrives.
+struct HeldShare {
+    reached: Arc<tokio::sync::Notify>,
+    delay: Duration,
+}
+
+impl Respond for HeldShare {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        self.reached.notify_one();
+        ResponseTemplate::new(200).set_body_json(json!({})).set_delay(self.delay)
+    }
+}
+
+fn bound_to(users: &[&Client]) -> RoomKeyRecipientBinding {
+    let mut binding = RoomKeyRecipientBinding::new();
+    for client in users {
+        binding.allow_user(client.user_id().unwrap().to_owned());
+    }
+    binding
+}
+
+/// A reaction whose first encryption is refused by patch 7's check (its
+/// session went to Bob, whom a later binding leaves out) is encrypted again
+/// under a fresh session, and that envelope carries no relation either.
+#[async_test]
+async fn test_a_reaction_encrypted_again_by_the_retry_keeps_its_relation_hidden() {
+    let room_id = room_id!("!portal:example.org");
+    let server = MatrixMockServer::new().await;
+    let (alice, bob) = alice_and_bob_in_rooms(&server, &[room_id]).await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/v3/sendToDevice/.*/.*"))
+        .respond_with(HeldShare { reached: reached.clone(), delay: Duration::from_secs(2) })
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    let room = alice.get_room(room_id).unwrap();
+    room.keep_relations_in_ciphertext();
+    let reaction = |key: &str| {
+        ReactionEventContent::new(Annotation::new(owned_event_id!("$target"), key.to_owned()))
+    };
+
+    // The first reaction's session is shared with Bob; while that share is
+    // held, the room is bound without him and a second reaction sent, so the
+    // first one's check after encrypting fails and it is encrypted again.
+    room.bind_room_key_recipients(bound_to(&[&alice, &bob]));
+    let first = room.send(reaction("🦉"));
+    let second = async {
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .expect("the first share reached the server");
+        room.bind_room_key_recipients(bound_to(&[&alice]));
+        room.send(reaction("🐢")).await.unwrap();
+    };
+    let (first, ()) =
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(first, second) })
+            .await
+            .expect("both sends finish");
+    first.unwrap();
+
+    let sent = sent_envelopes(&server, room_id).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let sessions: Vec<_> = sent.iter().map(|(_, json)| json["session_id"].clone()).collect();
+    for (body, json) in &sent {
+        assert!(json.get("m.relates_to").is_none(), "{body}");
+        assert!(!body.contains("$target"), "{body}");
+    }
+    // Both left under the session made after the rebinding: the first was
+    // encrypted twice.
+    assert_eq!(sessions[0], sessions[1], "{sessions:?}");
 }
