@@ -2676,22 +2676,25 @@ async fn test_decrypted_event_reports_its_megolm_message_index() {
         ciphertexts.push(result.content);
     }
 
-    let event_with = |event_id: &str, content: &Raw<crate::types::events::room::encrypted::RoomEncryptedEventContent>| {
-        json_convert(&json!({
-            "event_id": event_id,
-            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
-            "sender": alice.user_id(),
-            "type": "m.room.encrypted",
-            "content": content,
-        }))
-        .unwrap()
-    };
-    let decrypted_index = async |event: &Raw<crate::types::events::room::encrypted::EncryptedEvent>| {
-        let result = bob.try_decrypt_room_event(event, room_id, &decryption_settings).await;
-        assert_let!(Ok(RoomEventDecryptionResult::Decrypted(decrypted)) = result);
-        assert_eq!(decrypted.encryption_info.session_id(), Some(group_session.session_id()));
-        decrypted.encryption_info.megolm_message_index()
-    };
+    let event_with =
+        |event_id: &str,
+         content: &Raw<crate::types::events::room::encrypted::RoomEncryptedEventContent>| {
+            json_convert(&json!({
+                "event_id": event_id,
+                "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+                "sender": alice.user_id(),
+                "type": "m.room.encrypted",
+                "content": content,
+            }))
+            .unwrap()
+        };
+    let decrypted_index =
+        async |event: &Raw<crate::types::events::room::encrypted::EncryptedEvent>| {
+            let result = bob.try_decrypt_room_event(event, room_id, &decryption_settings).await;
+            assert_let!(Ok(RoomEventDecryptionResult::Decrypted(decrypted)) = result);
+            assert_eq!(decrypted.encryption_info.session_id(), Some(group_session.session_id()));
+            decrypted.encryption_info.megolm_message_index()
+        };
 
     // Each new message has its own index, in the order Alice encrypted them.
     assert_eq!(decrypted_index(&event_with("$first", &ciphertexts[0])).await, Some(0));
