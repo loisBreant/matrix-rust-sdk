@@ -437,6 +437,38 @@ async fn test_late_keys_query_response_updates_own_device() {
     assert!(device.is_cross_signing_trusted());
 }
 
+// Filow patch 12: a device told to forget its identity holds none of its
+// private keys and no longer trusts it, nor a device it signed, even when the
+// homeserver serves the same identity again: nothing on the device holds its
+// master key, so the keys query does not mark it verified again.
+#[async_test]
+async fn test_a_forgotten_identity_is_neither_held_nor_trusted_again() {
+    use test_json::keys_query_sets::VerificationViolationTestData as DataSet;
+
+    let machine = OlmMachine::new(DataSet::own_id(), device_id!("MYDEVICE")).await;
+    machine.bootstrap_cross_signing(false).await.unwrap();
+    let device =
+        machine.get_device(DataSet::own_id(), machine.device_id(), None).await.unwrap().unwrap();
+    let keys_query = build_keys_query_for_device(&device, &machine).await;
+    machine.receive_keys_query_response(&TransactionId::new(), &keys_query).await.unwrap();
+    let own = machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap().own().unwrap();
+    assert!(own.is_verified());
+
+    machine.forget_cross_signing_identity().await.unwrap();
+
+    let status = machine.cross_signing_status().await;
+    assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);
+    let own = machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap().own().unwrap();
+    assert!(!own.is_verified(), "the stored identity is still trusted");
+
+    machine.receive_keys_query_response(&TransactionId::new(), &keys_query).await.unwrap();
+    let own = machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap().own().unwrap();
+    assert!(!own.is_verified(), "the identity served again is trusted again");
+    let device =
+        machine.get_device(DataSet::own_id(), machine.device_id(), None).await.unwrap().unwrap();
+    assert!(!device.is_cross_signing_trusted());
+}
+
 /// Given an OlmMachine and Device, build a /keys/query response that contains
 /// identity information and a device signature, so this device will be verified
 /// after we process this.

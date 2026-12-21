@@ -872,6 +872,34 @@ impl OlmMachine {
         })
     }
 
+    /// Forget this device's private cross-signing keys and stop trusting
+    /// the own identity they belong to (Filow patch 12).
+    ///
+    /// A reset now generates its identity without committing it until the
+    /// new keys are uploaded ([`UncommittedCrossSigningReset`]), so a
+    /// refused reset leaves the device on the identity it held. A client
+    /// that knows that identity is compromised (a revoked device held its
+    /// private keys) drops it with this method: the device then holds no
+    /// private key of it, and the stored public identity is no longer
+    /// verified. A keys query serving the same identity again does not mark
+    /// it verified, since nothing here holds its master key; importing the
+    /// private keys again does.
+    pub async fn forget_cross_signing_identity(&self) -> StoreResult<()> {
+        let identity = {
+            let mut held = self.inner.user_identity.lock().await;
+            *held = PrivateCrossSigningIdentity::empty(self.user_id());
+            held.clone()
+        };
+        let mut changes = Changes { private_identity: Some(identity), ..Default::default() };
+        if let Some(own) =
+            self.inner.store.get_identity(self.user_id()).await?.and_then(|i| i.own())
+        {
+            own.inner.mark_as_unverified();
+            changes.identities.changed.push(crate::identities::UserIdentityData::Own(own.inner));
+        }
+        self.inner.store.save_changes(changes).await
+    }
+
     /// Upload the device keys for this [`OlmMachine`].
     ///
     /// **Warning**: Do not use this method if
