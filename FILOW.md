@@ -625,9 +625,8 @@ both ways: `cargo test -p matrix-sdk-crypto --lib` with and without
 
 `OlmMachine::forget_cross_signing_identity` (matrix-sdk-crypto,
 `machine/mod.rs`) and `Encryption::forget_cross_signing_identity`
-(matrix-sdk). The device's private cross-signing keys are replaced with an
-empty identity, and the stored own identity is marked unverified, both saved
-at once.
+(matrix-sdk). The device's private cross-signing keys are cleared in place,
+and the stored own identity is marked unverified, both saved at once.
 
 ### Why Filow needs it
 
@@ -640,9 +639,11 @@ that (review H-1 of Filow issue 1685): the revoked device held the old
 identity's private keys and could sign a device of its own, so a device whose
 replacement is refused must not keep trusting that identity. With 0.20 it
 would keep it, verified, since the homeserver still publishes it. Filow
-calls this method when a replacement is refused, before restoring the
-published identity from secret storage (which holds none while a
-replacement is owed).
+calls this method before every replacement it starts, ahead of the first
+request, so a replacement refused, failed, cut short or dropped with the
+process leaves the device trusting no identity; a refused or failed one then
+restores the published identity from secret storage (which holds none while
+a replacement is owed).
 
 The private-identity lock is held until the save, so a keys query checking
 the private identity meanwhile sees either the keys or the forgotten
@@ -651,10 +652,11 @@ a copy of the private identity just before shares its key slots, so saving
 that copy afterwards writes no key back. What such a keys query can still
 save is its copy of the public identity, verified, when it reports it
 changed under the same master key (stores do not save an unchanged one). A
-revoked device holding the old master key could sign such a change. That
-copy lingers until the next replacement, but nothing trusts through it for
-long: with no private master key held, no keys query marks it verified
-again, and Filow forgets before every replacement it starts. Gossiped
+revoked device holding the old master key could sign such a change, and the
+homeserver would have to deliver it inside the forget's local window. That
+verified record then stays until the next replacement, and trusts the
+devices the new self-signing key signs; no private key comes back, and no
+keys query marks the identity verified again once the record is gone. Gossiped
 secrets cannot bring the keys back: Filow builds with
 `refuse-secret-requests` (patch 5), and `experimental-push-secrets` stays
 off.
@@ -670,8 +672,10 @@ key. Importing the private keys again does.
 by a copy taken before), the
 stored identity is not verified, and the same keys query served again
 verifies neither the identity nor the device it signed. Without
-`mark_as_unverified` the stored identity stays trusted; without the reset of
-the private identity the keys are still held.
+`mark_as_unverified` the stored identity stays trusted; replacing the private
+identity instead of clearing its keys leaves them in the copy. Filow's
+`a_replacement_dropped_mid_flight_leaves_a_reopened_device_trusting_none`
+covers the save: without it, the store reopened still holds the keys.
 
 ## Dependency bump: rusqlite 0.42.0
 
