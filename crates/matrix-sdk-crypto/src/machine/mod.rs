@@ -885,12 +885,12 @@ impl OlmMachine {
     /// it verified, since nothing here holds its master key; importing the
     /// private keys again does.
     pub async fn forget_cross_signing_identity(&self) -> StoreResult<()> {
-        let identity = {
-            let mut held = self.inner.user_identity.lock().await;
-            *held = PrivateCrossSigningIdentity::empty(self.user_id());
-            held.clone()
-        };
-        let mut changes = Changes { private_identity: Some(identity), ..Default::default() };
+        // Held to the save, so a keys query checking the private identity
+        // meanwhile sees either the keys or the forgotten identity, never
+        // the keys gone with the public identity still verified.
+        let mut held = self.inner.user_identity.lock().await;
+        *held = PrivateCrossSigningIdentity::empty(self.user_id());
+        let mut changes = Changes { private_identity: Some(held.clone()), ..Default::default() };
         if let Some(own) =
             self.inner.store.get_identity(self.user_id()).await?.and_then(|i| i.own())
         {
