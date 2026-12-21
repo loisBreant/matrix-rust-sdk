@@ -1,7 +1,12 @@
 # Filow patches on matrix-rust-sdk
 
-This branch is `matrix-sdk-0.19.1` (upstream tag, commit `b18166c68`) plus
-the patches Filow needs and upstream does not ship. Filow pins a commit of it
+This branch is `matrix-sdk-0.20.1` (upstream tag, commit `055c87000`) plus
+the patches Filow needs and upstream does not ship. It was rebased from
+0.19.1 for the advisories of 2026-12-17 (RUSTSEC-2026-0699 to -0704, Filow
+issue 2574). In 0.20 upstream moved the encryption step of a send into
+`prepare_message_like_event` (room/futures.rs): patches 1, 3, 7 and 10
+apply there, so every message-like send takes them. The rusqlite 0.42.0 bump
+(RUSTSEC-2026-0459) is kept: 0.20.1 still pins 0.41. Filow pins a commit of it
 in the `[patch.crates-io]` tables of `client_core/Cargo.toml` and
 `app/src-tauri/Cargo.toml` (Filow ADR 0025); each new patch is a new commit
 here and a new pin there.
