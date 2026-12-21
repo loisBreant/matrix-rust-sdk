@@ -453,8 +453,12 @@ async fn test_a_forgotten_identity_is_neither_held_nor_trusted_again() {
     machine.receive_keys_query_response(&TransactionId::new(), &keys_query).await.unwrap();
     let own = machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap().own().unwrap();
     assert!(own.is_verified());
+    // A copy taken just before, as a keys query in flight holds one.
+    let copy = machine.inner.user_identity.lock().await.clone();
 
     machine.forget_cross_signing_identity().await.unwrap();
+
+    assert!(!copy.has_master_key().await, "a copy taken before still holds the keys");
 
     let status = machine.cross_signing_status().await;
     assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);

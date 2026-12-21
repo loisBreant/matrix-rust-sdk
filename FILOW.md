@@ -646,13 +646,18 @@ replacement is owed).
 
 The private-identity lock is held until the save, so a keys query checking
 the private identity meanwhile sees either the keys or the forgotten
-identity. A keys query that checked it just before and saves after could
-write back its copy still verified, but only for an identity it reports
-changed under the same master key (stores do not save an unchanged one):
-that needs a new self-signing or user-signing key signed by the master key,
-which Filow never makes. Gossiped secrets cannot bring the keys back either:
-Filow builds with `refuse-secret-requests` (patch 5), which neither sends nor
-answers `m.secret.request`.
+identity. The keys are cleared in place, not replaced: a keys query that took
+a copy of the private identity just before shares its key slots, so saving
+that copy afterwards writes no key back. What such a keys query can still
+save is its copy of the public identity, verified, when it reports it
+changed under the same master key (stores do not save an unchanged one). A
+revoked device holding the old master key could sign such a change. That
+copy lingers until the next replacement, but nothing trusts through it for
+long: with no private master key held, no keys query marks it verified
+again, and Filow forgets before every replacement it starts. Gossiped
+secrets cannot bring the keys back: Filow builds with
+`refuse-secret-requests` (patch 5), and `experimental-push-secrets` stays
+off.
 
 A keys query serving the same identity again does not mark it verified:
 `IdentityManager` does that only when the device holds the private master
@@ -661,7 +666,8 @@ key. Importing the private keys again does.
 ### Tests
 
 `test_a_forgotten_identity_is_neither_held_nor_trusted_again`
-(`machine/tests/mod.rs`): after the call, no private key is held, the
+(`machine/tests/mod.rs`): after the call, no private key is held (not even
+by a copy taken before), the
 stored identity is not verified, and the same keys query served again
 verifies neither the identity nor the device it signed. Without
 `mark_as_unverified` the stored identity stays trusted; without the reset of
