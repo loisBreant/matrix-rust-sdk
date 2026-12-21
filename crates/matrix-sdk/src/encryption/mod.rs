@@ -1682,6 +1682,20 @@ impl Encryption {
         Ok(())
     }
 
+    /// Forget this device's private cross-signing keys and stop trusting
+    /// the own identity they belong to (Filow patch 12).
+    ///
+    /// A reset that is not authorized leaves the device on the identity it
+    /// held (see [`Encryption::reset_cross_signing`]). A client that knows
+    /// that identity is compromised drops it with this method; see
+    /// `OlmMachine::forget_cross_signing_identity`.
+    pub async fn forget_cross_signing_identity(&self) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        olm.forget_cross_signing_identity().await?;
+        Ok(())
+    }
+
     /// Reset the cross-signing keys.
     ///
     /// # Example

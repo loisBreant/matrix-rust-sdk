@@ -15,6 +15,7 @@ Tracking issues: https://github.com/loisBreant/Filow/issues/106 (patch 1),
 https://github.com/loisBreant/Filow/issues/537 (patch 2),
 https://github.com/loisBreant/Filow/issues/1560 (patch 3),
 https://github.com/loisBreant/Filow/issues/1685 (patches 4 and 5),
+https://github.com/loisBreant/Filow/issues/2574 (patch 12),
 https://github.com/loisBreant/Filow/issues/1691 (patch 6),
 https://github.com/loisBreant/Filow/issues/1762 (patch 7),
 https://github.com/loisBreant/Filow/issues/223 (patch 8),
@@ -619,6 +620,42 @@ a plaintext relation wins either way) and upstream's
 both ways: `cargo test -p matrix-sdk-crypto --lib` with and without
 `--features plaintext-relations-only`. In Filow, `client_core`'s
 `a_relation_only_in_the_clear_envelope_is_not_believed` (trust.rs).
+
+## Patch 12: forget the own cross-signing identity on request
+
+`OlmMachine::forget_cross_signing_identity` (matrix-sdk-crypto,
+`machine/mod.rs`) and `Encryption::forget_cross_signing_identity`
+(matrix-sdk). The device's private cross-signing keys are replaced with an
+empty identity, and the stored own identity is marked unverified, both saved
+at once.
+
+### Why Filow needs it
+
+Since 0.20 a reset commits its new identity only after the new keys are
+uploaded (upstream commit 9df73603d, `UncommittedCrossSigningReset`). Up to
+0.19.1 the new identity was committed when the reset started, so a reset the
+homeserver refused left the device on an identity nobody published, and it
+trusted no device. Filow's identity replacement after a revocation relied on
+that (review H-1 of Filow issue 1685): the revoked device held the old
+identity's private keys and could sign a device of its own, so a device whose
+replacement is refused must not keep trusting that identity. With 0.20 it
+would keep it, verified, since the homeserver still publishes it. Filow
+calls this method when a replacement is refused, before restoring the
+published identity from secret storage (which holds none while a
+replacement is owed).
+
+A keys query serving the same identity again does not mark it verified:
+`IdentityManager` does that only when the device holds the private master
+key. Importing the private keys again does.
+
+### Tests
+
+`test_a_forgotten_identity_is_neither_held_nor_trusted_again`
+(`machine/tests/mod.rs`): after the call, no private key is held, the
+stored identity is not verified, and the same keys query served again
+verifies neither the identity nor the device it signed. Without
+`mark_as_unverified` the stored identity stays trusted; without the reset of
+the private identity the keys are still held.
 
 ## Dependency bump: rusqlite 0.42.0
 
