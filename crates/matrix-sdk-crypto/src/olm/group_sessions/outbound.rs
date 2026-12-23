@@ -714,6 +714,15 @@ impl OutboundGroupSession {
         self.invalidated.load(Ordering::Relaxed)
     }
 
+    /// Whether this session was made for `max` sealed messages and has
+    /// encrypted `encrypted` messages, no other use of it before or between
+    /// them (Filow patch 13).
+    pub(crate) fn sealed_only(&self, max: u64, encrypted: u64) -> bool {
+        !self.invalidated()
+            && self.settings.max_messages == Some(max)
+            && self.message_count.load(Ordering::SeqCst) == encrypted
+    }
+
     /// Mark the session as shared.
     ///
     /// Messages shouldn't be encrypted with the session before it has been
@@ -1113,6 +1122,49 @@ mod tests {
             let (encrypted, key) = session_with(Some(2), 100).await;
             assert_eq!(encrypted, 2);
             assert_eq!(key["com.beeper.max_messages"], 2);
+        }
+
+        #[async_test]
+        async fn test_a_session_used_for_anything_else_is_not_a_sealed_one() {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("ALICE"))
+                    .static_data;
+            let session = |max_messages| {
+                let settings = EncryptionSettings { max_messages, ..Default::default() };
+                let account = &account;
+                async move {
+                    account
+                        .create_group_session_pair(
+                            room_id!("!room:example.org"),
+                            settings,
+                            SenderData::unknown(),
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                }
+            };
+            let sealed = session(Some(2)).await;
+            sealed.encrypt_helper("sealed".to_owned()).await;
+            assert!(sealed.sealed_only(2, 1));
+            assert!(!sealed.sealed_only(1, 1), "made for another number of messages");
+            sealed.encrypt_helper("someone else's".to_owned()).await;
+            assert!(!sealed.sealed_only(2, 1), "another event was encrypted with it");
+            sealed.invalidate_session();
+            assert!(!sealed.sealed_only(2, 2));
+
+            let ordinary = session(None).await;
+            ordinary.encrypt_helper("sealed".to_owned()).await;
+            assert!(!ordinary.sealed_only(1, 1), "its recipients were told no limit");
+        }
+
+        /// Stored by a build before the patch, a session has no such field.
+        #[async_test]
+        async fn test_settings_stored_before_the_patch_load_with_no_limit() {
+            let mut stored = serde_json::to_value(EncryptionSettings::default()).unwrap();
+            stored.as_object_mut().unwrap().remove("max_messages").unwrap();
+            let loaded: EncryptionSettings = serde_json::from_value(stored).unwrap();
+            assert_eq!(loaded.max_messages, None);
         }
 
         #[async_test]

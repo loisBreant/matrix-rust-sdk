@@ -4,8 +4,8 @@ This branch is `matrix-sdk-0.20.1` (upstream tag, commit `055c87000`) plus
 the patches Filow needs and upstream does not ship. It was rebased from
 0.19.1 for the advisories of 2026-12-17 (RUSTSEC-2026-0699 to -0704, Filow
 issue 2574). In 0.20 upstream moved the encryption step of a send into
-`prepare_message_like_event` (room/futures.rs): patches 1, 3, 7, 10
-and 13 apply there, so every message-like send takes them. The rusqlite 0.42.0 bump
+`prepare_message_like_event` (room/futures.rs): patches 1, 3, 7 and 10
+apply there, so every message-like send takes them. The rusqlite 0.42.0 bump
 (RUSTSEC-2026-0459) is kept: 0.20.1 still pins 0.41. Filow pins a commit of it
 in the `[patch.crates-io]` tables of `client_core/Cargo.toml` and
 `app/src-tauri/Cargo.toml` (Filow ADR 0025); each new patch is a new commit
@@ -690,19 +690,26 @@ covers the save: without it, the store reopened still holds the keys.
   one new session through `prepare_message_like_event`, so patches 1, 3, 7
   and 10 apply as to a send, and discards that session before it returns: no
   other event uses it. It returns nothing (`Error::SealFailed`) for an empty
-  list, for a room not known to be encrypted (checked before a key is shared,
-  and again on each result), or if the session changed between two events.
+  list, for a room not known to be encrypted, or unless, after each event,
+  the room's session is the one made for this seal and has encrypted the
+  seal's events and nothing else (`OlmMachine::room_key_sealed_only`). That
+  last check is what catches a discard that did nothing because the stored
+  session could not be read.
 - While it runs, `BaseClient::limit_next_room_key` sets
   `EncryptionSettings::max_messages` on the room's next session: the session
   expires after that many messages (or the room's own rotation, if shorter)
   and its room key carries `com.beeper.max_messages`, which mautrix-go reads
-  to delete the key once it has decrypted them. The limit ends when its guard
+  to delete the key once it has decrypted them all (its
+  `delete_fully_used_on_decrypt`; if one never reaches it, the key goes with
+  age). The limit ends when its guard
   is dropped, with the future too.
 - A seal dropped half way leaves its session as the room's current one. It
   still encrypts no more than it was made for, and the next one has no limit.
-- The caller serialises it with its other sends in the room: a send running
-  at the same time could use the sealed session. Filow holds one checked send
-  at a time per room.
+- The caller must serialise it with its other sends and seals in the room.
+  One running at the same time can take the sealed session or end its limit,
+  which the check above refuses, or panic: encrypting under an expired
+  session is an assertion upstream. Filow holds one checked send at a time
+  per room, in its one process.
 
 Without a call to `seal` nothing changes: `max_messages` is `None`, and an
 outbound session stored before this patch loads as such.

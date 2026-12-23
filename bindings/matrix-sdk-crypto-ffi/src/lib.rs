@@ -697,6 +697,7 @@ impl From<EncryptionSettings> for RustEncryptionSettings {
             rotation_period_msgs: v.rotation_period_msgs,
             history_visibility: v.history_visibility.into(),
             sharing_strategy,
+            max_messages: None,
         }
     }
 }

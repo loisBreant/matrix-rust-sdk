@@ -229,6 +229,21 @@ impl GroupSessionManager {
             })
     }
 
+    /// Whether the room's outbound session is `session_id`, made for `max`
+    /// sealed messages, and has encrypted `encrypted` of them and nothing
+    /// else (Filow patch 13).
+    pub async fn room_key_sealed_only(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        max: u64,
+        encrypted: u64,
+    ) -> bool {
+        self.sessions.get_or_load(room_id).await.is_some_and(|session| {
+            session.session_id() == session_id && session.sealed_only(max, encrypted)
+        })
+    }
+
     fn shared_only_with(session: &OutboundGroupSession, user_id: &UserId) -> bool {
         session.sharing_view().shared_with_users().all(|shared| shared == user_id)
     }

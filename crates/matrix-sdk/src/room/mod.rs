@@ -2642,9 +2642,11 @@ impl Room {
     /// that gives them to someone else to send later. They share one Megolm
     /// session that no other event uses, given to the same recipients, under
     /// the same checks, as a send's. Fails, returning nothing, unless every
-    /// one of them was encrypted.
+    /// one of them was encrypted under that session.
     ///
-    /// The caller serialises it with its other sends in the room.
+    /// The caller must serialise it with its other sends and seals in the
+    /// room: one running at the same time can make this fail, or panic on a
+    /// session that expired under it.
     #[cfg(feature = "e2e-encryption")]
     pub async fn seal(
         &self,

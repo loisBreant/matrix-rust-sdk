@@ -509,8 +509,8 @@ pub(super) async fn seal(
         return Err(crate::Error::SealFailed("there is nothing to seal"));
     }
     // `prepare_message_like_event` returns the content in clear when the room
-    // is not known as encrypted: checked here before a key is shared, and
-    // again on every result.
+    // is not known as encrypted: checked here before the room's key is
+    // discarded for nothing, and again on every result.
     if !room.latest_encryption_state().await?.is_encrypted() {
         return Err(crate::Error::SealFailed("the room is not known to be encrypted"));
     }
@@ -519,8 +519,7 @@ pub(super) async fn seal(
     let limit = room.client.base_client().limit_next_room_key(room.room_id(), events.len() as u64);
     let sealed = async {
         let mut contents = Vec::with_capacity(events.len());
-        let mut session: Option<String> = None;
-        for (event_type, content) in events {
+        for (encrypted, (event_type, content)) in (1..).zip(events) {
             let prepared =
                 prepare_message_like_event(room, event_type, content.clone(), None).await?;
             let used = prepared
@@ -528,10 +527,16 @@ pub(super) async fn seal(
                 .as_ref()
                 .and_then(|info| info.session_id())
                 .filter(|_| prepared.event_type == "m.room.encrypted")
-                .ok_or(crate::Error::SealFailed("the event was not encrypted"))?
-                .to_owned();
-            if session.get_or_insert_with(|| used.clone()) != &used {
-                return Err(crate::Error::SealFailed("the room key changed between two events"));
+                .ok_or(crate::Error::SealFailed("the event was not encrypted"))?;
+            // Checked, not assumed: a discard that could not read the stored
+            // session leaves it in use, and so would a send that did not wait
+            // for this one. A session the room replaced starts its count
+            // again, so this refuses that too.
+            let olm = room.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+            if !olm.room_key_sealed_only(room.room_id(), used, events.len() as u64, encrypted).await
+            {
+                return Err(crate::Error::SealFailed("the room key is not these events' own"));
             }
             contents.push(prepared.content);
         }

@@ -10,10 +10,14 @@ use matrix_sdk::{
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
-    RoomId, RoomVersionId, event_id,
-    events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
+    EventEncryptionAlgorithm, RoomId, RoomVersionId, event_id,
+    events::{
+        AnyMessageLikeEventContent,
+        room::{encryption::RoomEncryptionEventContent, message::RoomMessageEventContent},
+    },
     room_id,
     serde::Raw,
+    uint,
 };
 use serde_json::{Value, json};
 use wiremock::{
@@ -27,6 +31,17 @@ async fn alice_and_bob(
     room_id: &RoomId,
     encrypted: bool,
 ) -> (Client, Client) {
+    let mut content = RoomEncryptionEventContent::new(EventEncryptionAlgorithm::MegolmV1AesSha2);
+    content.rotation_period_msgs = Some(uint!(100));
+    alice_and_bob_with(server, room_id, encrypted.then_some(content)).await
+}
+
+/// [`alice_and_bob`], in a room with this encryption, or none.
+async fn alice_and_bob_with(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+    encryption: Option<RoomEncryptionEventContent>,
+) -> (Client, Client) {
     server.mock_crypto_endpoints_preset().await;
     let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
     let alice_id = alice.user_id().unwrap().to_owned();
@@ -38,8 +53,8 @@ async fn alice_and_bob(
         .mount()
         .await;
     server.mock_room_send().ok(event_id!("$sent")).mount().await;
-    if !encrypted {
-        server.mock_room_state_encryption().plain().mount().await;
+    if encryption.is_none() {
+        server.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
     }
     server
         .mock_sync()
@@ -48,8 +63,8 @@ async fn alice_and_bob(
                 .add_state_event(f.create(&alice_id, RoomVersionId::V1))
                 .add_state_event(f.member(&alice_id))
                 .add_state_event(f.member(&bob_id));
-            if encrypted {
-                room = room.add_state_event(f.room_encryption());
+            if let Some(content) = encryption {
+                room = room.add_state_event(f.event(content).state_key(""));
             }
             builder.add_joined_room(room);
         })
@@ -118,7 +133,7 @@ async fn test_sealed_events_are_sent_nowhere_and_share_a_session_of_their_own() 
     send(&room, "before").await;
     let sealed = room.seal(&[text("tomorrow"), text("the day after")]).await.unwrap();
     let again = room.seal(&[text("next week")]).await.unwrap();
-    assert_eq!(sent_sessions(&server).await.len(), 1, "a sealed event was sent");
+    assert_eq!(bodies(&server, "/send/").await.len(), 1, "a sealed event was sent");
     send(&room, "after").await;
 
     assert_eq!(sealed.len(), 2);
@@ -185,6 +200,28 @@ async fn test_a_recipient_the_binding_leaves_out_gets_no_key_to_sealed_events() 
     assert_ne!(session_of(&sealed[0]), session_of(&with_bob[0]));
 }
 
+/// A room that changes its key every two messages cannot seal three under
+/// one: nothing is returned, and the key the third made encrypts nothing sent
+/// after.
+#[async_test]
+async fn test_a_seal_the_room_key_does_not_last_for_fails_and_leaves_no_session() {
+    let room_id = room_id!("!portal:example.org");
+    let server = MatrixMockServer::new().await;
+    let mut content = RoomEncryptionEventContent::new(EventEncryptionAlgorithm::MegolmV1AesSha2);
+    content.rotation_period_msgs = Some(uint!(2));
+    let (alice, _bob) = alice_and_bob_with(&server, room_id, Some(content)).await;
+    let room = alice.get_room(room_id).unwrap();
+    let shares = async || bodies(&server, "/sendToDevice/m.room.encrypted/").await.len();
+
+    let refused = room.seal(&[text("one"), text("two"), text("three")]).await;
+
+    assert!(matches!(refused, Err(Error::SealFailed(_))), "{refused:?}");
+    let before = shares().await;
+    assert_eq!(before, 2);
+    send(&room, "after").await;
+    assert_eq!(shares().await, before + 1, "the failed seal's session was used again");
+}
+
 /// Answers a `/sendToDevice` only after a long delay, and says it arrived.
 struct HeldShare(Arc<tokio::sync::Notify>);
 
@@ -223,5 +260,6 @@ async fn test_a_seal_dropped_while_its_key_is_shared_limits_no_later_key() {
     }
     let sent = sent_sessions(&server).await;
     assert_eq!(sent.len(), 3);
+    assert_ne!(sent[0], sent[1], "the dropped seal's session outlived its one message");
     assert_eq!(sent[1], sent[2], "a later key is still limited to one message");
 }

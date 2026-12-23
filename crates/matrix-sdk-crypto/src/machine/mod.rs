@@ -1508,6 +1508,22 @@ impl OlmMachine {
         self.inner.group_session_manager.room_key_shared_within(room_id, session_id, binding).await
     }
 
+    /// Whether the outbound room key of `room_id` is `session_id`, made for
+    /// `max` sealed messages, and has encrypted `encrypted` of them and
+    /// nothing else (Filow patch 13).
+    pub async fn room_key_sealed_only(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        max: u64,
+        encrypted: u64,
+    ) -> bool {
+        self.inner
+            .group_session_manager
+            .room_key_sealed_only(room_id, session_id, max, encrypted)
+            .await
+    }
+
     /// Encrypts the given content using Olm for each of the given devices.
     ///
     /// The 1-to-1 session must be established prior to this call by using the
