@@ -113,6 +113,10 @@ pub struct EncryptionSettings {
     /// will send to all devices.
     #[serde(default)]
     pub sharing_strategy: CollectStrategy,
+    /// For a sealed session: the messages it is for. No more are encrypted
+    /// with it, and the room key says so (`com.beeper.max_messages`).
+    #[serde(default)]
+    pub max_messages: Option<u64>,
 }
 
 impl Default for EncryptionSettings {
@@ -125,6 +129,7 @@ impl Default for EncryptionSettings {
             rotation_period_msgs: ROTATION_MESSAGES,
             history_visibility: HistoryVisibility::Shared,
             sharing_strategy: CollectStrategy::default(),
+            max_messages: None,
         }
     }
 }
@@ -150,6 +155,7 @@ impl EncryptionSettings {
             rotation_period_msgs,
             history_visibility,
             sharing_strategy,
+            max_messages: None,
         }
     }
 
@@ -176,6 +182,7 @@ impl EncryptionSettings {
             rotation_period_msgs,
             history_visibility,
             sharing_strategy,
+            max_messages: None,
         })
     }
 }
@@ -691,7 +698,13 @@ impl OutboundGroupSession {
         // and at most 10000 messages. Realistically Megolm uses u32 for it's
         // internal counter and one could use the Megolm session for up to
         // u32::MAX messages, but we're staying on the safe side of things.
-        let rotation_period_msgs = self.settings.rotation_period_msgs.clamp(1, 10_000);
+        let rotation_period_msgs = self
+            .settings
+            .max_messages
+            .map_or(self.settings.rotation_period_msgs, |max| {
+                max.min(self.settings.rotation_period_msgs)
+            })
+            .clamp(1, 10_000);
 
         count >= rotation_period_msgs || self.elapsed()
     }
@@ -751,15 +764,16 @@ impl OutboundGroupSession {
         let shared_history =
             shared_history_from_history_visibility(&self.settings.history_visibility);
 
-        RoomKeyContent::MegolmV1AesSha2(
-            MegolmV1AesSha2RoomKeyContent::new(
-                self.room_id().to_owned(),
-                self.session_id().to_owned(),
-                session_key,
-                shared_history,
-            )
-            .into(),
-        )
+        let mut content = MegolmV1AesSha2RoomKeyContent::new(
+            self.room_id().to_owned(),
+            self.session_id().to_owned(),
+            session_key,
+            shared_history,
+        );
+        if let Some(max) = self.settings.max_messages {
+            content.set_max_messages(max);
+        }
+        RoomKeyContent::MegolmV1AesSha2(content.into())
     }
 
     /// Create a read-only view into the device sharing state of this session.
@@ -1056,6 +1070,62 @@ mod tests {
 
         assert_eq!(settings.rotation_period, Duration::from_millis(3600));
         assert_eq!(settings.rotation_period_msgs, 500);
+    }
+
+    /// Filow patch 13: a sealed session is for the messages it was made for.
+    mod sealed_session {
+        use matrix_sdk_test::async_test;
+        use ruma::{device_id, room_id, user_id};
+
+        use crate::{Account, EncryptionSettings, olm::SenderData};
+
+        /// How many messages a session with these settings encrypts, up to
+        /// five, and the room key it hands out.
+        async fn session_with(
+            max_messages: Option<u64>,
+            rotation_period_msgs: u64,
+        ) -> (usize, serde_json::Value) {
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("ALICE"))
+                    .static_data;
+            let settings =
+                EncryptionSettings { max_messages, rotation_period_msgs, ..Default::default() };
+            let (session, _) = account
+                .create_group_session_pair(
+                    room_id!("!room:example.org"),
+                    settings,
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+            session.mark_as_shared();
+            let key = serde_json::to_value(session.as_content().await).unwrap();
+            let mut encrypted = 0;
+            while encrypted < 5 && !session.expired() {
+                session.encrypt_helper("x".to_owned()).await;
+                encrypted += 1;
+            }
+            (encrypted, key)
+        }
+
+        #[async_test]
+        async fn test_a_sealed_session_ends_after_its_messages_and_says_so() {
+            let (encrypted, key) = session_with(Some(2), 100).await;
+            assert_eq!(encrypted, 2);
+            assert_eq!(key["com.beeper.max_messages"], 2);
+        }
+
+        #[async_test]
+        async fn test_an_ordinary_session_and_its_key_are_unchanged() {
+            let (encrypted, key) = session_with(None, 100).await;
+            assert_eq!(encrypted, 5);
+            assert!(key.get("com.beeper.max_messages").is_none());
+        }
+
+        #[async_test]
+        async fn test_a_limit_never_outlasts_the_rooms_own_rotation() {
+            assert_eq!(session_with(Some(4), 1).await.0, 1);
+        }
     }
 
     /// Filow patch 9: only the relation's own fields reach the clear

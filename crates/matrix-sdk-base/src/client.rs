@@ -150,6 +150,11 @@ pub struct BaseClient {
     #[cfg(feature = "e2e-encryption")]
     room_key_recipient_bindings: Arc<SyncRwLock<BTreeMap<OwnedRoomId, RoomKeyRecipientBinding>>>,
 
+    /// How many messages the next room key of a room is for, while
+    /// `Room::seal` runs.
+    #[cfg(feature = "e2e-encryption")]
+    room_key_max_messages: Arc<SyncRwLock<BTreeMap<OwnedRoomId, u64>>>,
+
     /// The rooms whose encrypted events keep their relations inside the
     /// ciphertext as MSC4392 has it (Filow patch 10, see
     /// [`BaseClient::keep_relations_in_ciphertext`]).
@@ -254,6 +259,8 @@ impl BaseClient {
             #[cfg(feature = "e2e-encryption")]
             room_key_recipient_bindings: Default::default(),
             #[cfg(feature = "e2e-encryption")]
+            room_key_max_messages: Default::default(),
+            #[cfg(feature = "e2e-encryption")]
             relations_in_ciphertext_rooms: Default::default(),
             #[cfg(feature = "e2e-encryption")]
             decryption_settings: DecryptionSettings {
@@ -302,6 +309,8 @@ impl BaseClient {
             room_key_recipient_strategy: self.room_key_recipient_strategy.clone(),
             own_user_only_room_keys: self.own_user_only_room_keys.clone(),
             room_key_recipient_bindings: self.room_key_recipient_bindings.clone(),
+            #[cfg(feature = "e2e-encryption")]
+            room_key_max_messages: self.room_key_max_messages.clone(),
             relations_in_ciphertext_rooms: self.relations_in_ciphertext_rooms.clone(),
             decryption_settings: self.decryption_settings.clone(),
             handle_verification_events,
@@ -1111,6 +1120,22 @@ impl BaseClient {
         Ok(filter)
     }
 
+    /// Until the result is dropped, a room key made for `room_id` is for
+    /// `messages` messages: no more are encrypted with it, and its recipients
+    /// are told.
+    #[cfg(feature = "e2e-encryption")]
+    #[must_use = "the limit ends when the result is dropped"]
+    pub fn limit_next_room_key(&self, room_id: &RoomId, messages: u64) -> impl Drop + Send + use<> {
+        struct Limit(Arc<SyncRwLock<BTreeMap<OwnedRoomId, u64>>>, OwnedRoomId);
+        impl Drop for Limit {
+            fn drop(&mut self) {
+                self.0.write().remove(&self.1);
+            }
+        }
+        self.room_key_max_messages.write().insert(room_id.to_owned(), messages);
+        Limit(self.room_key_max_messages.clone(), room_id.to_owned())
+    }
+
     /// Get a to-device request that will share a room key with users in a room.
     #[cfg(feature = "e2e-encryption")]
     pub async fn share_room_key(&self, room_id: &RoomId) -> Result<Vec<Arc<ToDeviceRequest>>> {
@@ -1135,13 +1160,15 @@ impl BaseClient {
 
                 let members = self.room_key_recipient_users(room_id, filter).await?;
 
-                let Some(settings) = EncryptionSettings::from_possibly_redacted(
+                let Some(mut settings) = EncryptionSettings::from_possibly_redacted(
                     room_encryption_event,
                     history_visibility,
                     self.room_key_recipient_strategy.clone(),
                 ) else {
                     return Err(Error::EncryptionNotEnabled);
                 };
+
+                settings.max_messages = self.room_key_max_messages.read().get(room_id).copied();
 
                 // Filow patch 7: read again here, inside the share, so the
                 // binding the share honours is the one in place now.

@@ -2638,6 +2638,21 @@ impl Room {
         self.client.base_client().relations_kept_in_ciphertext(self.room_id())
     }
 
+    /// Encrypts `events` for this room and sends none of them: for a caller
+    /// that gives them to someone else to send later. They share one Megolm
+    /// session that no other event uses, given to the same recipients, under
+    /// the same checks, as a send's. Fails, returning nothing, unless every
+    /// one of them was encrypted.
+    ///
+    /// The caller serialises it with its other sends in the room.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn seal(
+        &self,
+        events: &[(&str, Raw<ruma::events::AnyMessageLikeEventContent>)],
+    ) -> Result<Vec<Raw<ruma::events::AnyMessageLikeEventContent>>> {
+        futures::seal(self, events).await
+    }
+
     /// Share a group session for a room.
     ///
     /// # Panics

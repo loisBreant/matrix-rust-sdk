@@ -499,6 +499,52 @@ async fn prepare_message_like_event<'a>(
     Ok(PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info })
 }
 
+/// [`Room::seal`]'s work.
+#[cfg(feature = "e2e-encryption")]
+pub(super) async fn seal(
+    room: &Room,
+    events: &[(&str, Raw<AnyMessageLikeEventContent>)],
+) -> Result<Vec<Raw<AnyMessageLikeEventContent>>> {
+    if events.is_empty() {
+        return Err(crate::Error::SealFailed("there is nothing to seal"));
+    }
+    // `prepare_message_like_event` returns the content in clear when the room
+    // is not known as encrypted: checked here before a key is shared, and
+    // again on every result.
+    if !room.latest_encryption_state().await?.is_encrypted() {
+        return Err(crate::Error::SealFailed("the room is not known to be encrypted"));
+    }
+    room.discard_room_key().await?;
+    // Dropped with this future too, so a cancelled seal limits no later key.
+    let limit = room.client.base_client().limit_next_room_key(room.room_id(), events.len() as u64);
+    let sealed = async {
+        let mut contents = Vec::with_capacity(events.len());
+        let mut session: Option<String> = None;
+        for (event_type, content) in events {
+            let prepared =
+                prepare_message_like_event(room, event_type, content.clone(), None).await?;
+            let used = prepared
+                .encryption_info
+                .as_ref()
+                .and_then(|info| info.session_id())
+                .filter(|_| prepared.event_type == "m.room.encrypted")
+                .ok_or(crate::Error::SealFailed("the event was not encrypted"))?
+                .to_owned();
+            if session.get_or_insert_with(|| used.clone()) != &used {
+                return Err(crate::Error::SealFailed("the room key changed between two events"));
+            }
+            contents.push(prepared.content);
+        }
+        Ok(contents)
+    }
+    .await;
+    drop(limit);
+    // Stored before anything is returned: no later event uses this session,
+    // whatever happened above.
+    room.discard_room_key().await?;
+    sealed
+}
+
 /// Future returned by [`Room::send_attachment`].
 #[allow(missing_debug_implementations)]
 pub struct SendAttachment<'a> {

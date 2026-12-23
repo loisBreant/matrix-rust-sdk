@@ -464,6 +464,11 @@ pub enum Error {
     /// key only they hold after it was rotated once; nothing was sent.
     #[error("the room key reached someone the room's binding leaves out")]
     RoomKeySharedBeyondBoundRecipients,
+
+    /// [`Room::seal`](crate::Room::seal) gave nothing.
+    #[cfg(feature = "e2e-encryption")]
+    #[error("the events were not sealed: {0}")]
+    SealFailed(&'static str),
 }
 
 #[rustfmt::skip] // stop rustfmt breaking the `<code>` in docs across multiple lines

@@ -161,6 +161,12 @@ impl MegolmV1AesSha2Content {
     ) -> Self {
         Self { room_id, session_id, session_key, other: Default::default(), shared_history }
     }
+
+    /// Tells the recipient how many messages the session is for: mautrix-go
+    /// deletes the key once it has decrypted them all.
+    pub(crate) fn set_max_messages(&mut self, max: u64) {
+        self.other.insert("com.beeper.max_messages".to_owned(), max.into());
+    }
 }
 
 #[cfg(not(tarpaulin_include))]

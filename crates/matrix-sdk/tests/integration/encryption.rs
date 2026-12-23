@@ -6,6 +6,7 @@ mod own_user_only_room_keys;
 mod recovery;
 mod relations_in_ciphertext;
 mod room_creation;
+mod sealed_events;
 mod secret_storage;
 mod secrets_from_memory;
 mod shared_history;

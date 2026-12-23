@@ -4,8 +4,8 @@ This branch is `matrix-sdk-0.20.1` (upstream tag, commit `055c87000`) plus
 the patches Filow needs and upstream does not ship. It was rebased from
 0.19.1 for the advisories of 2026-12-17 (RUSTSEC-2026-0699 to -0704, Filow
 issue 2574). In 0.20 upstream moved the encryption step of a send into
-`prepare_message_like_event` (room/futures.rs): patches 1, 3, 7 and 10
-apply there, so every message-like send takes them. The rusqlite 0.42.0 bump
+`prepare_message_like_event` (room/futures.rs): patches 1, 3, 7, 10
+and 13 apply there, so every message-like send takes them. The rusqlite 0.42.0 bump
 (RUSTSEC-2026-0459) is kept: 0.20.1 still pins 0.41. Filow pins a commit of it
 in the `[patch.crates-io]` tables of `client_core/Cargo.toml` and
 `app/src-tauri/Cargo.toml` (Filow ADR 0025); each new patch is a new commit
@@ -21,7 +21,8 @@ https://github.com/loisBreant/Filow/issues/1762 (patch 7),
 https://github.com/loisBreant/Filow/issues/223 (patch 8),
 https://github.com/loisBreant/Filow/issues/2101 (patch 9),
 https://github.com/loisBreant/Filow/issues/2286 (patch 10),
-https://github.com/loisBreant/Filow/issues/2290 (patch 11)
+https://github.com/loisBreant/Filow/issues/2290 (patch 11),
+https://github.com/loisBreant/Filow/issues/2531 (patch 13)
 
 ## Patch 1: encrypt reactions in encrypted rooms
 
@@ -676,6 +677,45 @@ verifies neither the identity nor the device it signed. Without
 identity instead of clearing its keys leaves them in the copy. Filow's
 `a_replacement_dropped_mid_flight_leaves_a_reopened_device_trusting_none`
 covers the save: without it, the store reopened still holds the keys.
+
+## Patch 13: seal events without sending them
+
+`crates/matrix-sdk/src/room/` (`mod.rs`, `futures.rs`),
+`crates/matrix-sdk/src/error.rs`, `crates/matrix-sdk-base/src/client.rs` and
+`crates/matrix-sdk-crypto/src/` (`olm/group_sessions/outbound.rs`,
+`types/events/room_key.rs`), additive:
+
+- `Room::seal(events)` encrypts the events for the room, in order, and sends
+  none of them. It discards the room's session first, encrypts them all under
+  one new session through `prepare_message_like_event`, so patches 1, 3, 7
+  and 10 apply as to a send, and discards that session before it returns: no
+  other event uses it. It returns nothing (`Error::SealFailed`) for an empty
+  list, for a room not known to be encrypted (checked before a key is shared,
+  and again on each result), or if the session changed between two events.
+- While it runs, `BaseClient::limit_next_room_key` sets
+  `EncryptionSettings::max_messages` on the room's next session: the session
+  expires after that many messages (or the room's own rotation, if shorter)
+  and its room key carries `com.beeper.max_messages`, which mautrix-go reads
+  to delete the key once it has decrypted them. The limit ends when its guard
+  is dropped, with the future too.
+- A seal dropped half way leaves its session as the room's current one. It
+  still encrypts no more than it was made for, and the next one has no limit.
+- The caller serialises it with its other sends in the room: a send running
+  at the same time could use the sealed session. Filow holds one checked send
+  at a time per room.
+
+Without a call to `seal` nothing changes: `max_messages` is `None`, and an
+outbound session stored before this patch loads as such.
+
+### Why Filow needs it
+
+Send later (Filow ADR 0215, issue 2531) hands the server a message already
+encrypted, to be sent at its hour while the user's device is off. Upstream
+encrypts only inside a send. The session is its own so that a key held until
+then opens nothing else.
+
+Tests: `crates/matrix-sdk/tests/integration/encryption/sealed_events.rs`, and
+`sealed_session` in `outbound.rs`.
 
 ## Dependency bump: rusqlite 0.42.0
 
